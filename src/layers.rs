@@ -51,7 +51,7 @@ impl State {
     for (p, &id) in grid.iter().enumerate() {
       if id == EMPTY { continue; }
       anyhow::ensure!((id as usize) < GRID_KEYS, "invalid key id {id}");
-      anyhow::ensure!(loc[id as usize] == EMPTY, "duplicate key {:?}", keycorpus::key_char(id));
+      anyhow::ensure!(loc[id as usize] == EMPTY, "duplicate key ID {id}");
       loc[id as usize] = p as u8;
     }
     anyhow::ensure!(loc.iter().all(|&p| p != EMPTY), "layout is missing one or more printable or special keys");
@@ -65,48 +65,37 @@ struct Pair {
   places: Vec<[u8; 2]>,
 }
 
-// Three families: one-hand 3×3 + 0, two-hand straight row + 9/0,
-// and two-hand straight row + 5/0. The two hands independently reverse
-// their direction; the extras are unconstrained except for the fixed arrows
-// and the four-key special row. Catalogues are sampled with equal family
-// probability, not proportional to the number of geometric variations.
+// Strict right-hand 3×3 for 1..9. Only the three-column offset,
+// the horizontal/vertical directions, 0 and the special row may change.
 struct NumberShapes {
-  families: [Vec<LowerPlacement>;3],
-  local: HashMap<[u8;10],Vec<LowerPlacement>>,
+  placements: Vec<LowerPlacement>,
+  local: HashMap<[u8;9],Vec<LowerPlacement>>,
 }
 
 impl NumberShapes {
-  fn core(p: &LowerPlacement, family: usize) -> [u8;10] {
-    let mut core: [u8;10] = p[..10].try_into().unwrap();
-    core[0] = EMPTY;
-    if family==1 {core[9]=EMPTY;}
-    if family==2 {core[5]=EMPTY;}
-    core
+  fn core(p: &LowerPlacement) -> [u8;9] {
+    p[1..10].try_into().unwrap()
   }
-  fn add(&mut self, family: usize, digits: [u8;10], rows: &[[u8;4]]) {
+  fn add(&mut self, digits: [u8;10], rows: &[[u8;4]]) {
     for row in rows {
       if row.iter().any(|p|digits.contains(p)) {continue;}
       let mut p=[EMPTY;LOWER_GROUP_LEN];
       p[..10].copy_from_slice(&digits);
       p[10..].copy_from_slice(row);
-      self.families[family].push(p);
+      self.placements.push(p);
     }
   }
   fn contains(&self, p: &LowerPlacement) -> bool {
-    self.families.iter().any(|family|family.binary_search(p).is_ok())
+    self.placements.binary_search(p).is_ok()
   }
   fn random(&self, rng:&mut fastrand::Rng) -> LowerPlacement {
-    let family=&self.families[rng.usize(..self.families.len())];
-    family[rng.usize(..family.len())]
+    self.placements[rng.usize(..self.placements.len())]
   }
   fn nearby(&self, current: &LowerPlacement, rng:&mut fastrand::Rng) -> LowerPlacement {
-    // Frequent local moves tune 0, the other spare digit and the special row
-    // without continually disturbing the eight/nine ordered digits.
+    // Tune 0 and the special row without disturbing the ordered 3×3.
     if rng.bool() {
-      for family in 0..3 {
-        if let Some(choices)=self.local.get(&Self::core(current,family)) {
-          return choices[rng.usize(..choices.len())];
-        }
+      if let Some(choices)=self.local.get(&Self::core(current)) {
+        return choices[rng.usize(..choices.len())];
       }
     }
     self.random(rng)
@@ -116,10 +105,10 @@ impl NumberShapes {
 fn number_shapes() -> NumberShapes {
   let slots=lower_slots();
   let rows=special_rows();
-  let mut shapes=NumberShapes {families:std::array::from_fn(|_|Vec::new()),local:HashMap::new()};
-  // 3×3 occupies three consecutive columns and all three rows. The fixed
-  // left-home arrows rule out a left-hand 3×3, so only the right survives.
-  for first_col in [0,1,6,7] {
+  let mut shapes=NumberShapes {placements:Vec::new(),local:HashMap::new()};
+  // Left-home arrows rule out a left-hand 3×3. Use either of the two
+  // consecutive three-column ranges on the right hand.
+  for first_col in [6,7] {
     for vertical_reverse in [false,true] {
       for horizontal_reverse in [false,true] {
         let mut digits=[EMPTY;10];
@@ -129,52 +118,18 @@ fn number_shapes() -> NumberShapes {
           let c=first_col+if horizontal_reverse {2-c}else{c};
           digits[n]=(LOWER*N+r*10+c) as u8;
         }
-        if digits[1..].iter().any(|p|!slots.contains(p)){continue;}
         for &zero in &slots {
           if digits[1..].contains(&zero){continue;}
           digits[0]=zero;
-          shapes.add(0,digits,&rows);
+          shapes.add(digits,&rows);
         }
       }
     }
   }
-  // 8 ordered digits across a single row. Either hand may contain the lower
-  // half of the sequence; each hand can be inroll or outroll independently.
-  for (family,extra) in [(1,9usize),(2,5usize)] {
-    let first=[1usize,2,3,4];
-    let second=if extra==9 {[5usize,6,7,8]}else{[6usize,7,8,9]};
-    for r in 0..3 {
-      let row:Vec<u8>=[0,1,2,3,6,7,8,9].into_iter().map(|c|(LOWER*N+r*10+c) as u8).collect();
-      if row.iter().any(|p|!slots.contains(p)){continue;}
-      for swap_hands in [false,true] {
-        let (left,right)=if swap_hands {(second,first)}else{(first,second)};
-        for left_reverse in [false,true] {
-          for right_reverse in [false,true] {
-            let mut digits=[EMPTY;10];
-            for i in 0..4 {
-              digits[left[i]]=row[if left_reverse{3-i}else{i}];
-              digits[right[i]]=row[4+if right_reverse{3-i}else{i}];
-            }
-            for &zero in &slots {
-              if row.contains(&zero){continue;}
-              for &other in &slots {
-                if other==zero || row.contains(&other){continue;}
-                digits[0]=zero;
-                digits[extra]=other;
-                shapes.add(family,digits,&rows);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  for (family,placements) in shapes.families.iter_mut().enumerate() {
-    placements.sort_unstable();
-    placements.dedup();
-    for &p in placements.iter() {
-      shapes.local.entry(NumberShapes::core(&p,family)).or_default().push(p);
-    }
+  shapes.placements.sort_unstable();
+  shapes.placements.dedup();
+  for &p in &shapes.placements {
+    shapes.local.entry(NumberShapes::core(&p)).or_default().push(p);
   }
   shapes
 }
@@ -635,59 +590,40 @@ mod tests{
   use super::*;
   fn cfg()->Config{crate::config::load_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/config.toml"))).unwrap()}
   #[test]
-  fn shapes_cover_all_families_and_keep_arrows_and_special_groups() {
+  fn shapes_are_strict_right_hand_3x3_with_separate_zero() {
     let shapes=number_shapes();
     let slots=lower_slots();
-    let blocks=special_rows();
-    assert_eq!(blocks.len(),5);
-    for (family,placements) in shapes.families.iter().enumerate() {
-      assert!(!placements.is_empty());
-      for p in placements {
-        assert!(p.iter().all(|&loc|slots.contains(&loc)));
-        let mut v=p.to_vec();v.sort_unstable();v.dedup();
-        assert_eq!(v.len(),LOWER_GROUP_LEN);
-        let control_row:[u8;4]=p[10..].try_into().unwrap();
-        assert!(blocks.contains(&control_row));
-        if family==0 {
-          let mut core=p[1..10].to_vec();core.sort_unstable();
-          let first=core[0];
-          assert!(first==66||first==67);
-          assert_eq!(core,(0..3).flat_map(|r|(0..3).map(move |c|first+r*10+c)).collect::<Vec<_>>());
-        } else {
-          let extra=if family==1{9}else{5};
-          let row=phys(p[1])/10;
-          assert_ne!(row,1); // left home arrows stay put
-          for d in 1..=9 {
-            assert_eq!(phys(p[d])/10==row,d!=extra);
-          }
-          assert_ne!(phys(p[0])/10,row);
-        }
+    assert!(!shapes.placements.is_empty());
+    for p in &shapes.placements {
+      assert!(p.iter().all(|&loc|slots.contains(&loc)));
+      let mut v=p.to_vec();v.sort_unstable();v.dedup();
+      assert_eq!(v.len(),LOWER_GROUP_LEN);
+      // The right-hand 3×3 occupies every right row, so the 4-key
+      // special row must be above or below the fixed arrows.
+      assert!(p[10..]==[60,61,62,63] || p[10..]==[80,81,82,83]);
+      let mut core=p[1..10].to_vec();core.sort_unstable();
+      let first=core[0];
+      assert!(first==66||first==67);
+      assert_eq!(core,(0..3).flat_map(|r|(0..3).map(move |c|first+r*10+c)).collect::<Vec<_>>());
+      let row_step=i16::from(p[4])-i16::from(p[1]);
+      let col_step=i16::from(p[2])-i16::from(p[1]);
+      assert!(row_step.abs()==10 && col_step.abs()==1);
+      for n in 1..=9 {
+        assert_eq!(i16::from(p[n]),i16::from(p[1])+((n-1)/3) as i16*row_step+((n-1)%3) as i16*col_step);
       }
     }
-    // Top row inroll, 5 and 0 on the bottom row of opposite hands;
-    // special keys may use the remaining full right-home hand row.
-    let sample=[87,60,61,62,63,81,69,68,67,66,76,77,78,79];
-    assert!(shapes.families[2].contains(&sample));
-    // Both extras on the right, special row on the left bottom.
-    let same_hand=[86,60,61,62,63,89,69,68,67,66,80,81,82,83];
-    assert!(shapes.contains(&same_hand));
-    // Bottom-row numeric core with both extras on top: special row can
-    // move to the opposite hand home row.
-    let bottom=[62,80,81,82,83,63,89,88,87,86,76,77,78,79];
-    assert!(shapes.contains(&bottom));
-    // 9/0 may be in different rows and on different hands.
-    let split_rows=[76,60,61,62,63,66,67,68,69,80,86,87,88,89];
-    assert!(shapes.families[1].contains(&split_rows));
-    // 3×3 + zero on the opposite hand; controls above/below fixed arrows.
+    // 0 may be on either hand; the special row can move above/below arrows.
     let keypad=[63,66,67,68,76,77,78,86,87,88,80,81,82,83];
-    assert!(shapes.families[0].contains(&keypad));
-    // No numeric group may use the reserved arrows or inner columns.
-    let mut bad=same_hand;bad[0]=70;assert!(!shapes.contains(&bad));
-    let mut bad=same_hand;bad[0]=84;assert!(!shapes.contains(&bad));
-    assert!(shapes.families.iter().flatten().any(|p|phys(p[0])/10==1));
-    for row in &blocks {
-      assert!(shapes.families.iter().flatten().any(|p|p[10..]==row[..]));
-    }
+    assert!(shapes.contains(&keypad));
+    let keypad=[76,67,68,69,77,78,79,87,88,89,60,61,62,63];
+    assert!(shapes.contains(&keypad));
+    let keypad=[79,88,87,86,78,77,76,68,67,66,80,81,82,83];
+    assert!(shapes.contains(&keypad));
+    // Reject the previous two-hand row result, and reserve fixed arrows/inner columns.
+    let old=[77,83,82,81,80,79,89,88,87,86,60,61,62,63];
+    assert!(!shapes.contains(&old));
+    let mut bad=keypad;bad[0]=70;assert!(!shapes.contains(&bad));
+    let mut bad=keypad;bad[0]=84;assert!(!shapes.contains(&bad));
   }
   #[test]
   fn layer_frequency_uses_wikipedia_and_code_symbols() {
