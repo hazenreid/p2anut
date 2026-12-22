@@ -114,7 +114,15 @@ impl<'a> Optimizer<'a> {
 
   // 이동에 쓰는 칸들이 모두 같은 구역(센터/바깥)인지. 제약이 없으면 항상 true
   fn same_zone(&self, ps: &[usize]) -> bool {
+    if self.outer_only { return ps.iter().all(|&p| !is_center_slot(p)); }
     self.center_mask == 0 || ps.iter().all(|&p| is_center_slot(p) == is_center_slot(ps[0]))
+  }
+
+  fn random_position(&self) -> usize {
+    loop {
+      let p = fastrand::usize(..ROWS * COLS);
+      if !self.outer_only || !is_center_slot(p) { return p; }
+    }
   }
 
   // 엘리트를 하나씩 찾음. 앞서 찾은 엘리트와 홈행이 min_home_diff 이상 다른 배열만. seeds: 저장된 이전 결과 (엘리트마다 첫 시작점으로 씀)
@@ -315,7 +323,7 @@ impl<'a> Optimizer<'a> {
   }
 
   fn random_cycle3(&self, cur: &Layout, ws: &mut SaWorkspace) -> Layout {
-    let p1 = fastrand::usize(..ROWS * COLS);
+    let p1 = self.random_position();
     let p2 = loop { let p = fastrand::usize(..ROWS * COLS); if p != p1 && self.same_zone(&[p1, p]) { break p; } };
     let p3 = loop { let p = fastrand::usize(..ROWS * COLS); if p != p1 && p != p2 && self.same_zone(&[p1, p]) { break p; } };
     self.swap3_cycle_delta(cur, p1, p2, p3, fastrand::bool(), ws)
@@ -536,7 +544,7 @@ impl<'a> Optimizer<'a> {
   #[allow(clippy::many_single_char_names, clippy::too_many_lines, clippy::similar_names)]
   fn random_permute_k(&self, base: &Layout, k: usize, ws: &mut SaWorkspace) -> Layout {
     // 제약이 있으면 첫 칸과 같은 구역(센터 6칸 또는 바깥 24칸) 안에서만 고름
-    let first = fastrand::usize(..ROWS * COLS);
+    let first = self.random_position();
     let mut pool = ALL_POSITIONS;
     let mut pool_len = 0;
     for &(r, c) in &ALL_POSITIONS {
@@ -723,6 +731,8 @@ mod tests {
     assert_eq!(rare & (1 << crate::SPACE_ID), 0);
     let (p,n) = crate::layout::scoring(&arrays, &c);
     let o = Optimizer::new_outer(arrays.clone(), &p, &n, 1, 0, c.sa.clone(), rare);
+    assert!(!o.same_zone(&[4, 5]));
+    assert!(o.same_zone(&[0, 9]));
     let mut l = Layout::make_random_outer(rare, &[], 0);
     l.calc_scores(&arrays, &p); l.calc_total_score(&n);
     let mut ws = SaWorkspace::new(&o.corpus_arrays);

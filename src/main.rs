@@ -294,7 +294,7 @@ fn cmd_symbols(result_path: &Path, config: &Config, args: &[String]) -> anyhow::
     let stem = Path::new(target).file_stem().map_or_else(|| "layout".to_string(), |s| s.to_string_lossy().into_owned());
     (read_layout(target)?, stem, target.to_string())
   };
-  anyhow::ensure!(base.key_count() == 27, "the base layout must hold a-z and the space key (_)");
+  anyhow::ensure!(base.key_count() == 27, "legacy symbols requires a full 27-key base; use layers for a 24-key base");
   println!("[Symbols] base: {what}");
   symbols::optimize(result_path, config, &base, &label)
 }

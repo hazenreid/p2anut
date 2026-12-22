@@ -525,4 +525,29 @@ mod tests{
     }
     assert!(tested>100);
   }
+  #[test]
+  fn search_outputs_a_shape_aligned_valid_layout() {
+    let mut config=cfg();
+    config.sa.starts_per_batch=2;
+    config.sa.max_starts=8;
+    config.sa.stop_after_hits=1;
+    config.symbols.steps=25_000;
+    let english=crate::test_util::stats();
+    let mut code=keycorpus::KeyCorpus::new();
+    keycorpus::count_text(b"fn xyz(v:u32)->Vec<u8>{let q=1.5; x::y[0]; z++;}",&mut code);
+    let code=code.into_stats();
+    let rare=english.to_arrays().rare_mask(3);
+    let base=Layout::make_random_outer(rare,&[],0);
+    let g=Ngrams::new(&english,&code,0.25,rare,1.0,1.0);
+    let t=Tables::new(&config);
+    let p=Problem::new(&base,&g,&t,&config).unwrap();
+    fastrand::seed(47);
+    let st=p.search(&config,None).unwrap();
+    assert!(p.valid(&st));
+    assert_eq!(p.violations(&st),0);
+    let before=p.total(&st);
+    let again=p.search(&config,Some(st)).unwrap();
+    assert!(p.total(&again)<=before+1e-8);
+  }
+
 }

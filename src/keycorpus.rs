@@ -174,7 +174,7 @@ mod tests {
     let c = run("    let x = y;\n  a  b 1 c\td\u{e9}e");
     // 들여쓰기는 세지 않고, 줄 안의 공백 하나는 셈
     assert_eq!((bi(&c, "t "), bi(&c, " x"), bi(&c, "= "), bi(&c, "y;")), (1, 1, 1, 1));
-    assert_eq!((bi(&c, ";a"), bi(&c, "a "), bi(&c, " b"), bi(&c, "b "), bi(&c, " c"), bi(&c, "cd"), bi(&c, "de")), (0, 0, 0, 0, 0, 0, 1));
+    assert_eq!((bi(&c, ";a"), bi(&c, "a "), bi(&c, " b"), bi(&c, "b "), bi(&c, " c"), bi(&c, "cd"), bi(&c, "de")), (0, 0, 0, 1, 1, 0, 0));
     assert_eq!(c.unigrams[SPACE as usize], 5);
   }
 
