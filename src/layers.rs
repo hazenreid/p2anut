@@ -66,7 +66,8 @@ struct Pair {
 }
 
 // Strict right-hand 3×3 for 1..9. Only the three-column offset,
-// the horizontal/vertical directions, 0 and the special row may change.
+// the horizontal/vertical directions, 0 on the spare right-hand column,
+// and the special row may change.
 struct NumberShapes {
   placements: Vec<LowerPlacement>,
   local: HashMap<[u8;9],Vec<LowerPlacement>>,
@@ -119,7 +120,7 @@ fn number_shapes() -> NumberShapes {
           digits[n]=(LOWER*N+r*10+c) as u8;
         }
         for &zero in &slots {
-          if digits[1..].contains(&zero){continue;}
+          if phys(zero)%10<6 || digits[1..].contains(&zero){continue;}
           digits[0]=zero;
           shapes.add(digits,&rows);
         }
@@ -593,8 +594,9 @@ mod tests{
   fn shapes_are_strict_right_hand_3x3_with_separate_zero() {
     let shapes=number_shapes();
     let slots=lower_slots();
-    assert!(!shapes.placements.is_empty());
+    assert_eq!(shapes.placements.len(),48);
     for p in &shapes.placements {
+      assert!(p[..10].iter().all(|&loc|phys(loc)%10>=6));
       assert!(p.iter().all(|&loc|slots.contains(&loc)));
       let mut v=p.to_vec();v.sort_unstable();v.dedup();
       assert_eq!(v.len(),LOWER_GROUP_LEN);
@@ -612,9 +614,14 @@ mod tests{
         assert_eq!(i16::from(p[n]),i16::from(p[1])+((n-1)/3) as i16*row_step+((n-1)%3) as i16*col_step);
       }
     }
-    // 0 may be on either hand; the special row can move above/below arrows.
-    let keypad=[63,66,67,68,76,77,78,86,87,88,80,81,82,83];
-    assert!(shapes.contains(&keypad));
+    // 0 must use the spare column on the same hand. The special row can
+    // move above/below arrows.
+    let left_zero=[63,66,67,68,76,77,78,86,87,88,80,81,82,83];
+    assert!(!shapes.contains(&left_zero));
+    for zero in [69,79,89] {
+      let keypad=[zero,66,67,68,76,77,78,86,87,88,80,81,82,83];
+      assert!(shapes.contains(&keypad));
+    }
     let keypad=[76,67,68,69,77,78,79,87,88,89,60,61,62,63];
     assert!(shapes.contains(&keypad));
     let keypad=[79,88,87,86,78,77,76,68,67,66,80,81,82,83];
