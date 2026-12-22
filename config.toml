@@ -22,18 +22,18 @@ min_home_diff = 2
 # (2026-11 확인: Scatter는 최신이 2026-05-01판, Clarkson은 enwiki가 없고, aerotechnet은 응답이 없어서 뺌. 미러는 최근 2~5개 날짜판만 보관)
 wikipedia_dump_url = [
   # 공식 (IP당 연결 수 제한)
-  "https://dumps.wikimedia.org/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
+  "https://dumps.wikimedia.org/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
   # 스웨덴 Umeå 대학 ACC (같은 기관의 두 주소)
-  "https://mirror.accum.se/mirror/wikimedia.org/dumps/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
-  "https://ftp.acc.umu.se/mirror/wikimedia.org/dumps/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
+  "https://mirror.accum.se/mirror/wikimedia.org/dumps/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
+  "https://ftp.acc.umu.se/mirror/wikimedia.org/dumps/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
   # Debian 서버의 Wikimedia 미러 (경로가 ACC와 같아 같은 기관의 세 번째 주소로 보임. 공식 목록에는 없음)
-  "https://cdimage.debian.org/mirror/wikimedia.org/dumps/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
+  "https://cdimage.debian.org/mirror/wikimedia.org/dumps/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
   # 미국 Your.org
-  "https://dumps.wikimedia.your.org/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
+  "https://dumps.wikimedia.your.org/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
   # 브라질 C3SL
-  "https://wikipedia.c3sl.ufpr.br/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
+  "https://wikipedia.c3sl.ufpr.br/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
   # 러시아 PDApps
-  "https://wikipedia.mirror.pdapps.org/enwiki/20261101/enwiki-20261101-pages-articles-multistream.xml.bz2",
+  "https://wikipedia.mirror.pdapps.org/enwiki/20261201/enwiki-20261201-pages-articles-multistream.xml.bz2",
 ]
 # 덤프를 result_path 아래에 먼저 받아 두기 (약 27GB, 끊기면 이어받기). 파일 이름은 URL의 마지막 부분
 wikipedia_download = true
