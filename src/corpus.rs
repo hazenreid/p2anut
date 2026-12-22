@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use anyhow::Context;
 use serde::{Serialize, Deserialize};
 use crate::layout::CHARS;
+use crate::keycorpus::KeyCorpus;
 
 #[derive(Clone)]
 pub struct CorpusArrays {
@@ -70,6 +71,8 @@ pub struct FastCorpus {
   pub trigrams: Box<[u64]>,
   // 공백(연속 공백은 하나로)을 양옆에 따라 나눈 개수. 확인용이며 코퍼스 파일에는 저장하지 않음 (SPACE_CASES 순서). 첫 경우만 셈
   pub space_cases: [u64; SPACE_CASES.len()],
+  // 위키 본문만 별도로 세는 심볼/숫자 통계. 기존 베이스용 통계는 그대로 유지.
+  pub layer_keys: Option<KeyCorpus>,
 }
 
 // 공백 경우: 첫 경우(단어 사이)만 누름과 n-gram으로 셈, 나머지는 개수만 보여 줌
@@ -88,7 +91,14 @@ impl FastCorpus {
       bigrams: Box::new([0; CHARS * CHARS]),
       trigrams: vec![0u64; CHARS * CHARS * CHARS].into_boxed_slice(),
       space_cases: [0; SPACE_CASES.len()],
+      layer_keys: None,
     }
+  }
+
+  pub fn with_layer_keys() -> Self {
+    let mut s = Self::new();
+    s.layer_keys = Some(KeyCorpus::new());
+    s
   }
 
   #[inline]
@@ -112,6 +122,12 @@ impl FastCorpus {
     for (a, b) in self.bigrams.iter_mut().zip(other.bigrams.iter()) { *a += b; }
     for (a, b) in self.trigrams.iter_mut().zip(other.trigrams.iter()) { *a += b; }
     for (a, b) in self.space_cases.iter_mut().zip(other.space_cases.iter()) { *a += b; }
+    if let Some(other) = &other.layer_keys {
+      match &mut self.layer_keys {
+        Some(keys) => keys.merge(other),
+        None => self.layer_keys = Some(other.clone()),
+      }
+    }
   }
 
   // 중간 저장용 (고정 길이 배열은 serde가 직접 못 다뤄서 Vec으로)
@@ -160,6 +176,14 @@ impl FastCorpus {
         stats.trigrams.insert((pp, p, c), cnt);
       }
     }
+    // 별도 집계에서 특수 키가 포함된 n-gram만 합침. 알파벳/공백-only 수치는 이전과 동일.
+    if let Some(keys) = self.layer_keys {
+      let extra = keys.into_stats();
+      let special = |ch: char| ch.is_ascii_punctuation() || ch.is_ascii_digit();
+      stats.letters.extend(extra.letters.into_iter().filter(|(c, _)| special(*c)));
+      stats.bigrams.extend(extra.bigrams.into_iter().filter(|((a,b), _)| special(*a) || special(*b)));
+      stats.trigrams.extend(extra.trigrams.into_iter().filter(|((a,b,c), _)| special(*a) || special(*b) || special(*c)));
+    }
     stats
   }
 }
@@ -171,6 +195,14 @@ impl CorpusStats {
       bigrams: HashMap::new(),
       trigrams: HashMap::new(),
     }
+  }
+
+  // 커버리지 절삭보다 먼저 특수 키를 제외하여 기존 베이스 최적화의 평가 기준을 보존.
+  pub fn retain_base_keys(&mut self) {
+    let base = |ch: char| ch.is_ascii_lowercase() || ch == ' ';
+    self.letters.retain(|&c, _| base(c));
+    self.bigrams.retain(|&(a,b), _| base(a) && base(b));
+    self.trigrams.retain(|&(a,b,c), _| base(a) && base(b) && base(c));
   }
 
   // 배치할 키는 a-z와 공백(id 26, 27번째 키). 공백이 낀 n-gram도 글자끼리의 것과 똑같이 씀

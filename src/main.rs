@@ -35,12 +35,16 @@ pub const SPACE_ID: u8 = 26;
 // 채점·최적화에 쓸 수 있는 가장 오래된 파서 버전: 단어 사이 공백만 세는 6부터 (스페이스 키도 배열에 두므로.
 // 5는 문장부호 옆 공백까지 세서 누름 횟수가 다르고, 그 전에는 공백을 세지 않음)
 const MIN_SCORING_PARSER: u32 = 6;
+const MIN_LAYER_PARSER: u32 = 7;
 
 // 저장된 코퍼스 불러오기 (전체 통계). min_parser보다 오래된 파서로 만든 것은 거부 (0 = 통계만 볼 때). 그 밖에 파서가 다르면 경고
 fn load_corpus(corpus_path: &Path, min_parser: u32) -> anyhow::Result<CorpusStats> {
   println!("[Load Corpus] {}", corpus_path.display());
   let (stats, parser_version) = CorpusStats::load(corpus_path.to_str().context("Invalid corpus path")?)?;
   if parser_version < min_parser {
+    if min_parser >= MIN_LAYER_PARSER {
+      anyhow::bail!("{} was built with parser v{parser_version}, before Wikipedia symbol/digit statistics (v{MIN_LAYER_PARSER}+); rebuild it with `analyze --reset`", corpus_path.display());
+    }
     anyhow::bail!("{} was built with parser v{parser_version}, which does not count spaces the way scoring needs (v{min_parser}+); rebuild it with `analyze --reset`",
       corpus_path.display());
   }
@@ -58,6 +62,7 @@ fn load_or_analyze(result_path: &Path, config: &Config, reset: bool, min_parser:
 
 // 최적화·채점용: 빈도가 낮은 빅/트라이그램을 config 기준으로 잘라 냄
 fn for_scoring(mut stats: CorpusStats, config: &Config) -> CorpusStats {
+  stats.retain_base_keys();
   stats.trim_by_coverage(config.bigram_coverage, config.trigram_coverage);
   stats
 }
@@ -169,7 +174,12 @@ fn print_results(results: &[Layout], scoring: Option<&Scoring>) {
 }
 
 fn cmd_analyze(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<()> {
-  let stats = load_or_analyze(result_path, config, reset, 0)?;
+  let mut stats = load_or_analyze(result_path, config, reset, 0)?;
+  if stats.letters.keys().any(|c| c.is_ascii_punctuation() || c.is_ascii_digit()) {
+    println!("[Wikipedia Corpus] symbols and digits (per 100 letters)");
+    keycorpus::print_summary(&stats);
+  }
+  stats.retain_base_keys();
   let used = for_scoring(stats.clone(), config);
   // (글자끼리, 공백이 낀 것) 개수
   let split = |s: &CorpusStats| {
@@ -269,7 +279,7 @@ fn run_optimize(result_path: &Path, config: &Config, english: &CorpusStats, rese
 // analyze + optimize + symbols 1: 코퍼스가 없거나 --reset이면 분석하고, 글자 배열을 최적화한 뒤 1등을 베이스로 심볼 레이어까지.
 // Ctrl-C로 최적화를 멈췄으면 심볼 레이어는 건너뜀
 fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<()> {
-  let english = load_or_analyze(result_path, config, reset, MIN_SCORING_PARSER)?;
+  let english = load_or_analyze(result_path, config, reset, MIN_LAYER_PARSER)?;
   run_optimize(result_path, config, &english, reset)?;
   if SHUTDOWN.load(Ordering::SeqCst) {
     println!("[Run] stopped before the layers; run `layers 1` to make them");
@@ -303,7 +313,7 @@ fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::R
   let args: Vec<_> = args.iter().filter(|a| a.as_str() != "--reset").collect();
   anyhow::ensure!(args.len() <= 1 && args.iter().all(|a| !a.starts_with("--")), "usage: <result_path> layers [N|layout_file]");
   let target = args.first().map_or("1", |s| s.as_str());
-  let english = load_corpus(&result_path.join(&config.corpus_file), MIN_SCORING_PARSER)?;
+  let english = load_corpus(&result_path.join(&config.corpus_file), MIN_LAYER_PARSER)?;
   let code = code::load_or_build(result_path, config)?;
   let s = Scoring::new(&english, Some(&code.letters), config);
   let rare = s.arrays.rare_mask(3);
@@ -332,7 +342,7 @@ fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::R
 }
 
 fn cmd_layers_score(result_path: &Path, config: &Config, files: &[String]) -> anyhow::Result<()> {
-  let english = load_corpus(&result_path.join(&config.corpus_file), MIN_SCORING_PARSER)?;
+  let english = load_corpus(&result_path.join(&config.corpus_file), MIN_LAYER_PARSER)?;
   let code = code::load_or_build(result_path, config)?;
   let rare = Scoring::new(&english, Some(&code.letters), config).arrays.rare_mask(3);
   layers::score_files(config, files, &english, &code.symbols, rare)
@@ -438,6 +448,17 @@ mod tests {
     let err = super::cmd_symbols(&dir, &config, &["1".to_string(), "--flip".to_string()]).unwrap_err().to_string();
     assert!(err.contains("unknown option --flip"), "{err}");
     assert!(!dir.exists());
+  }
+
+  #[test]
+  fn base_coverage_ignores_new_wikipedia_special_ngrams() {
+    let config = crate::config::load_config(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"))).unwrap();
+    let old = crate::test_util::stats();
+    let mut enriched = old.clone();
+    enriched.letters.insert('.', 1_000_000);
+    enriched.bigrams.insert(('a','.'), 1_000_000);
+    enriched.trigrams.insert(('a','.','b'), 1_000_000);
+    assert_eq!(super::for_scoring(old, &config), super::for_scoring(enriched, &config));
   }
 
   #[test]

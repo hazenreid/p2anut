@@ -7,6 +7,7 @@
 // 심볼 레이어가 씀 (기호가 낀 n-gram). 글자 배열(code_share)용 코드 코퍼스는 위키 규칙으로 따로 셈 (code.rs)
 #![allow(clippy::cast_possible_truncation)]
 use crate::corpus::CorpusStats;
+use serde::{Deserialize, Serialize};
 
 pub const SYMBOLS: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 pub const NSYM: usize = 32;
@@ -46,7 +47,7 @@ pub fn char_key(ch: char) -> Option<u8> {
   if ch == ' ' { Some(SPACE) } else if ch.is_ascii() { key_of(ch as u8) } else { None }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 pub struct KeyCorpus {
   pub unigrams: Box<[u64]>,
   pub bigrams: Box<[u64]>,

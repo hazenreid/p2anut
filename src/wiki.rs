@@ -105,7 +105,11 @@ fn analyze_xml(xml: impl std::io::BufRead, sample: f64, limit: usize, stats: &mu
   let mut n = 0usize;
   dump::scan_articles(xml, sample, |_, raw| {
     if SHUTDOWN.load(Ordering::SeqCst) { return Err(interrupted()); }
-    analyze_bytes(cleaner.clean(raw), stats);
+    let cleaned = cleaner.clean(raw);
+    analyze_bytes(cleaned, stats);
+    if let Some(keys) = &mut stats.layer_keys {
+      crate::keycorpus::count_text(cleaned, keys);
+    }
     n += 1;
     if progress && n.is_multiple_of(10_000) {
       print!("\r[Wikipedia Dump] {n} articles          ");
@@ -118,7 +122,7 @@ fn analyze_xml(xml: impl std::io::BufRead, sample: f64, limit: usize, stats: &mu
 // bz2 덤프를 처음부터 순차 분석 (HTTP 스트림 또는 파일). limit > 0이면 앞쪽 limit개 문서만
 pub fn analyze_sequential(source: impl Read, sample: f64, limit: usize) -> anyhow::Result<(FastCorpus, ScanCounts)> {
   let decoder = MultiBzDecoder::new(BufReader::with_capacity(1 << 20, source));
-  let mut stats = FastCorpus::new();
+  let mut stats = FastCorpus::with_layer_keys();
   let counts = analyze_xml(BufReader::with_capacity(1 << 20, decoder), sample, limit, &mut stats, true)
     .map_err(|e| if SHUTDOWN.load(Ordering::SeqCst) { anyhow::anyhow!("corpus analysis interrupted") } else { e })?;
   println!("\r[Wikipedia Dump] done: {} articles          ", counts.articles);
@@ -184,7 +188,7 @@ fn analyze_range(path: &Path, start: u64, end: u64, sample: f64) -> anyhow::Resu
   let mut f = File::open(path)?;
   f.seek(SeekFrom::Start(start))?;
   let decoder = MultiBzDecoder::new(BufReader::with_capacity(1 << 20, f.take(end - start)));
-  let mut stats = FastCorpus::new();
+  let mut stats = FastCorpus::with_layer_keys();
   let counts = analyze_xml(BufReader::with_capacity(1 << 20, decoder), sample, 0, &mut stats, false)?;
   Ok((stats, counts))
 }
@@ -202,12 +206,15 @@ struct Checkpoint {
   bigrams: Vec<u64>,
   trigrams: Vec<u64>,
   space_cases: Vec<u64>,
+  layer_keys: Option<crate::keycorpus::KeyCorpus>,
 }
 
 impl Checkpoint {
   fn matches(&self, dump_len: u64, sample: f64) -> bool {
     self.parser_version == dump::PARSER_VERSION && self.dump_len == dump_len && self.sample_bits == sample.to_bits()
       && self.done.len() + 1 == self.boundaries.len()
+      && self.layer_keys.as_ref().is_some_and(|k| k.unigrams.len() == crate::keycorpus::KEYS
+        && k.bigrams.len() == crate::keycorpus::KEYS.pow(2) && k.trigrams.len() == crate::keycorpus::KEYS.pow(3))
   }
 
   fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -238,7 +245,8 @@ pub fn analyze_file_parallel(path: &Path, sample: f64, checkpoint: &Path) -> any
     println!("[Wikipedia Dump] ignoring {} (different dump, parser or sample)", checkpoint.display());
   }
   let (boundaries, progress) = if let Some(c) = resumed {
-    let stats = FastCorpus::from_vecs(&c.letters, &c.bigrams, &c.trigrams, &c.space_cases)?;
+    let mut stats = FastCorpus::from_vecs(&c.letters, &c.bigrams, &c.trigrams, &c.space_cases)?;
+    stats.layer_keys = c.layer_keys;
     let done_n = c.done.iter().filter(|&&d| d).count();
     println!("[Wikipedia Dump] resuming: {done_n}/{} chunks already done (delete {} to start over)", c.done.len(), checkpoint.display());
     (c.boundaries, Progress { stats, counts: c.counts, done: c.done })
@@ -251,7 +259,7 @@ pub fn analyze_file_parallel(path: &Path, sample: f64, checkpoint: &Path) -> any
       println!("                 Use *-pages-articles-multistream.xml.bz2 for parallel analysis.");
     }
     let n = b.len() - 1;
-    (b, Progress { stats: FastCorpus::new(), counts: ScanCounts::default(), done: vec![false; n] })
+    (b, Progress { stats: FastCorpus::with_layer_keys(), counts: ScanCounts::default(), done: vec![false; n] })
   };
 
   let total = boundaries.len() - 1;
@@ -270,7 +278,7 @@ pub fn analyze_file_parallel(path: &Path, sample: f64, checkpoint: &Path) -> any
     let (letters, bigrams, trigrams, space_cases) = p.stats.to_vecs();
     Checkpoint {
       parser_version: dump::PARSER_VERSION, dump_len: len, sample_bits: sample.to_bits(),
-      boundaries: boundaries.clone(), done: p.done.clone(), counts: p.counts, letters, bigrams, trigrams, space_cases,
+      boundaries: boundaries.clone(), done: p.done.clone(), counts: p.counts, letters, bigrams, trigrams, space_cases, layer_keys: p.stats.layer_keys.clone(),
     }.save(checkpoint)?;
     let done_n = p.done.iter().filter(|&&d| d).count();
     print!("\r[Wikipedia Dump] {done_n}/{total} chunks ({:.1}%), {} articles          ",
@@ -405,6 +413,15 @@ mod tests {
       counts.add(&c);
     }
     assert_eq!(merged, seq);
+    let all = seq.clone().into_stats();
+    assert_eq!(all.letters.get(&'.'), Some(&60));
+    assert!(all.letters.contains_key(&'0'));
+    assert!(all.bigrams.contains_key(&('s', '.')));
+    let mut base = all;
+    base.retain_base_keys();
+    let mut base_only = seq.clone();
+    base_only.layer_keys = None;
+    assert_eq!(base, base_only.into_stats());
     assert_eq!(counts.articles, 60);
 
     let cp = path.with_extension("partial");
@@ -431,7 +448,7 @@ mod tests {
     let mut done = vec![false; n];
     done[0] = true;
     let checkpoint = Checkpoint { parser_version: dump::PARSER_VERSION, dump_len: len, sample_bits: 1.0f64.to_bits(),
-      boundaries: b.clone(), done, counts: c0, letters, bigrams, trigrams, space_cases };
+      boundaries: b.clone(), done, counts: c0, letters, bigrams, trigrams, space_cases, layer_keys: doubled.layer_keys.clone() };
     checkpoint.save(&cp).unwrap();
 
     let (seq, _) = analyze_sequential(&data[..], 1.0, 0).unwrap();

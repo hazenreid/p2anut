@@ -47,28 +47,35 @@ struct Pair {
   places: Vec<[u8; 2]>,
 }
 
-// Every connected choice of ten out of twelve positions on the right hand of
-// Lower. 1..9 increase left-to-right, and the row direction can be reversed.
-// Zero can take any position in the selected shape.
+// 숫자 10개는 한 덩어리. 행/열 안에 심볼로 인한 구멍을 허용하지 않고,
+// 1..9는 행마다 왼쪽→오른쪽, 위→아래 또는 아래→위. 0은 행의 한쪽 끝에 둔다.
+fn digit_shape_ok(shape: &[u8]) -> bool {
+  let contains = |r: usize, c: usize| shape.iter().any(|&p| phys(p) == r*10+c);
+  let contiguous = |cells: Vec<bool>| {
+    let Some(first) = cells.iter().position(|&v| v) else {return false;};
+    let last = cells.iter().rposition(|&v| v).unwrap();
+    cells[first..=last].iter().all(|&v| v)
+  };
+  (0..3).all(|r| contiguous((6..10).map(|c| contains(r,c)).collect()))
+    && (6..10).all(|c| contiguous((0..3).map(|r| contains(r,c)).collect()))
+}
+
+fn zero_at_row_edge(shape: &[u8], zero: u8) -> bool {
+  let p=phys(zero);
+  let has = |c: usize| shape.iter().any(|&x| phys(x)==p/10*10+c);
+  !(p%10>6 && p%10<9 && has(p%10-1) && has(p%10+1))
+}
+
 fn number_shapes() -> Vec<[u8; 10]> {
   let cells: Vec<u8> = (0..3).flat_map(|r| (6..10).map(move |c| (LOWER*N + r*10 + c) as u8)).collect();
   let mut result = Vec::new();
   for a in 0..cells.len() {
     for b in a+1..cells.len() {
       let shape: Vec<u8> = cells.iter().enumerate().filter(|(i, _)| *i != a && *i != b).map(|(_, &p)| p).collect();
-      let adjacent = |p: u8, q: u8| {
-        let (p, q) = (phys(p), phys(q));
-        (p/10).abs_diff(q/10) + (p%10).abs_diff(q%10) == 1
-      };
-      let mut seen = vec![shape[0]];
-      let mut i = 0;
-      while i < seen.len() {
-        let p = seen[i];
-        for &q in &shape { if adjacent(p,q) && !seen.contains(&q) { seen.push(q); } }
-        i += 1;
-      }
-      if seen.len() != 10 { continue; }
+      if !digit_shape_ok(&shape) {continue;}
+      // 10 of 12 cells plus contiguous rows/columns ensures the group is connected.
       for &zero in &shape {
+        if !zero_at_row_edge(&shape,zero) {continue;}
         for reverse in [false, true] {
           let mut rest: Vec<u8> = shape.iter().copied().filter(|&p| p != zero).collect();
           if reverse { rest.sort_unstable_by_key(|&p| (2-phys(p)/10, phys(p)%10)); }
@@ -93,17 +100,8 @@ struct Ngrams {
 }
 impl Ngrams {
   fn new(english: &CorpusStats, code: &CorpusStats, share: f64, rare: u32, bigram: f64, trigram: f64) -> Self {
-    // Alphabet frequencies follow the same configured language/code mix.
-    // With code_share=0 the alphabet is English-only, but code still provides
-    // symbol/digit events (normalized per 100 letters) for meaningful placement.
-    let mut stats = english.mixed(code, share);
-    if share == 0.0 {
-      let c = english.mixed(code, 1.0);
-      let special = |ch: char| ch.is_ascii_punctuation() || ch.is_ascii_digit();
-      stats.letters.extend(c.letters.into_iter().filter(|(x, _)| special(*x)));
-      stats.bigrams.extend(c.bigrams.into_iter().filter(|((a,b), _)| special(*a) || special(*b)));
-      stats.trigrams.extend(c.trigrams.into_iter().filter(|((a,b,c), _)| special(*a) || special(*b) || special(*c)));
-    }
+    // 위키와 Rust가 모두 문장부호·숫자 통계를 제공하므로 전체 키에 동일한 혼합 비율 적용.
+    let stats = english.mixed(code, share);
     let movable = |id: u8| id >= FIRST_SYM || (id < 26 && rare & (1 << id) != 0);
     let denom = stats.letters.iter().filter(|(c, _)| c.is_ascii_lowercase()).map(|(_, &n)| n as f64).sum::<f64>().max(1.0);
     let scale = 100.0 / denom;
@@ -135,6 +133,15 @@ impl Ngrams {
     }
     Self { uni, grams, of }
   }
+
+  fn print_frequencies(&self, rare: u32, share: f64) {
+    let mut keys:Vec<usize>=(0..KEYS).filter(|&id| id>=FIRST_SYM as usize || (id<26 && rare & (1<<id)!=0)).collect();
+    keys.sort_by(|&a,&b| self.uni[b].total_cmp(&self.uni[a]).then(a.cmp(&b)));
+    println!("[Layers] mixed frequency per 100 letters (Wikipedia {:.0}% / Rust {:.0}%; movable keys)", (1.0-share)*100.0,share*100.0);
+    for row in keys.chunks(8) {
+      println!("  {}",row.iter().map(|&id|format!("{}:{:.3}",keycorpus::key_char(id as u8),self.uni[id])).collect::<Vec<_>>().join("  "));
+    }
+  }
 }
 
 struct Work { mark: Vec<u32>, stamp: u32 }
@@ -147,6 +154,7 @@ struct Problem<'a> {
   t: &'a Tables,
   tap_cost: f64,
   base_extra: f64,
+  zero_off_home_extra: f64,
   slots: Vec<u8>,
   pairs: Vec<Pair>,
   paired: [bool; KEYS],
@@ -181,7 +189,7 @@ impl<'a> Problem<'a> {
       }
     }
     let tap_cost = t.eff.iter().copied().fold(f64::INFINITY, f64::min);
-    Ok(Self {base,rare,g,t,tap_cost,base_extra:f64::from(config.symbols.base_slot_extra),slots,pairs,paired,shapes:number_shapes()})
+    Ok(Self {base,rare,g,t,tap_cost,base_extra:f64::from(config.symbols.base_slot_extra),zero_off_home_extra:f64::from(config.symbols.zero_off_home_extra),slots,pairs,paired,shapes:number_shapes()})
   }
 
   fn allowed(&self, p: u8, id: u8) -> bool {
@@ -308,9 +316,13 @@ impl<'a> Problem<'a> {
     self.relocate(st,&digits,&self.shapes[rng.usize(..self.shapes.len())])
   }
 
+  fn effort_cost(&self,id:usize,p:u8)->f64 {
+    self.t.eff[phys(p)]+if layer(p)==BASE {self.base_extra} else {0.0}
+      + if id==FIRST_DIGIT as usize && phys(p)/10!=1 {self.zero_off_home_extra}else{0.0}
+  }
   fn uni_cost(&self,st:&State,id:usize)->f64 {
     let p=st.loc[id];
-    self.g.uni[id]*(self.t.eff[phys(p)]+if layer(p)==BASE{self.base_extra}else{self.tap_cost})
+    self.g.uni[id]*(self.effort_cost(id,p)+if layer(p)==BASE{0.0}else{self.tap_cost})
   }
   fn gram_cost(&self,st:&State,g:&Gram)->f64 {
     let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);
@@ -392,7 +404,7 @@ impl<'a> Problem<'a> {
     let mut tap_count=[0.0;3];
     for id in 0..KEYS {
       let p=st.loc[id];let f=self.g.uni[id];
-      effort+=f*(self.t.eff[phys(p)]+if layer(p)==BASE{self.base_extra}else{0.0});
+      effort+=f*self.effort_cost(id,p);
       if layer(p)!=BASE{tap_count[layer(p)]+=f;taps+=f*self.tap_cost;}
     }
     for g in &self.g.grams{
@@ -452,21 +464,26 @@ fn parse(s:&str)->Result<(Layout,State)> {
 pub fn optimize(dir:&Path,config:&Config,base:&Layout,label:&str,english:&CorpusStats,code:&CorpusStats)->Result<()> {
   let rare=(0..26).filter(|&i|base.pos[i]==EMPTY).fold(0u32,|m,i|m|1<<i);
   let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
+  g.print_frequencies(rare,config.code_share);
   let t=Tables::new(config);
   let p=Problem::new(base,&g,&t,config)?;
-  let out=dir.join(format!("layers-{label}.txt"));
-  let seed=std::fs::read_to_string(&out).ok().and_then(|s|parse(&s).ok()).filter(|(b,s)| b.slots==base.slots&&p.valid(s)&&p.violations(s)==0).map(|(_,s)|s);
+  let out=dir.join("layers.txt");
+  // 이전 파일 이름은 해당 베이스와 새 제약에 맞는 경우에만 시작점으로 사용.
+  let seed=[out.clone(), dir.join(format!("layers-{label}.txt"))].into_iter()
+    .filter_map(|path|std::fs::read_to_string(path).ok().and_then(|s|parse(&s).ok()))
+    .find(|(b,s)| b.slots==base.slots&&p.valid(s)&&p.violations(s)==0).map(|(_,s)|s);
   let st=p.search(config,seed)?;
   anyhow::ensure!(p.valid(&st)&&p.violations(&st)==0,"optimizer returned an invalid layout");
   let result=text(&st);
-  print!("{result}");p.report(&st);
-  let tmp=out.with_extension("txt.tmp");std::fs::write(&tmp,result)?;std::fs::rename(&tmp,&out)?;
-  println!("[Layers] saved {}",out.display());Ok(())
+  let tmp=out.with_extension("txt.tmp");std::fs::write(&tmp,&result)?;std::fs::rename(&tmp,&out)?;
+  print!("{result}");
+  Ok(())
 }
 pub fn score_files(config:&Config,files:&[String],english:&CorpusStats,code:&CorpusStats,rare:u32)->Result<()> {
   anyhow::ensure!(!files.is_empty(),"usage: <result_path> layers-score <layers_file>...");
   let t=Tables::new(config);
   let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
+  g.print_frequencies(rare,config.code_share);
   for f in files {
     let (base,st)=parse(&std::fs::read_to_string(f).with_context(||format!("reading {f}"))?)?;
     anyhow::ensure!(base.base_ok(rare),"{f}: base does not match current rare letters");
@@ -481,15 +498,36 @@ mod tests{
   use super::*;
   fn cfg()->Config{crate::config::load_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/config.toml"))).unwrap()}
   #[test]
-  fn shapes_have_ordered_digits_and_free_zero(){
+  fn shapes_have_no_holes_ordered_digits_and_edge_zero(){
     let s=number_shapes();assert!(!s.is_empty()&&s.len()<=1320);
+    // 이전의 4-2-4 결과는 두 열에 세로 구멍이 있었음.
+    let old=[78,86,87,88,89,79,66,67,68,69];
+    assert!(!digit_shape_ok(&old));
+    assert!(!s.contains(&old));
+    assert!(s.iter().any(|p|phys(p[0])/10==1));
     for p in s{
       assert!(p.iter().all(|&x|layer(x)==LOWER&&phys(x)%10>=6));
       let mut v=p.to_vec();v.sort_unstable();v.dedup();assert_eq!(v.len(),10);
+      assert!(digit_shape_ok(&p));
+      assert!(zero_at_row_edge(&p,p[0]));
       let forward=|a:u8,b:u8|phys(a)<phys(b);
       let reverse=|a:u8,b:u8| (2-phys(a)/10,phys(a)%10)<(2-phys(b)/10,phys(b)%10);
       assert!(p[1..].windows(2).all(|w|forward(w[0],w[1]))||p[1..].windows(2).all(|w|reverse(w[0],w[1])));
     }
+  }
+  #[test]
+  fn layer_frequency_uses_wikipedia_and_code_symbols() {
+    let id=|c|keycorpus::char_key(c).unwrap() as usize;
+    // CorpusStats rounds mixed integer counts; use sufficiently many events.
+    let mut en2=keycorpus::KeyCorpus::new();let mut code2=keycorpus::KeyCorpus::new();
+    keycorpus::count_text(&b"ab,9. ".repeat(100),&mut en2);
+    keycorpus::count_text(&b"ab;0! ".repeat(100),&mut code2);
+    let en=en2.into_stats();let code=code2.into_stats();
+    let g=Ngrams::new(&en,&code,0.25,0,1.0,1.0);
+    assert_eq!(g.uni[id(',')],37.5);assert_eq!(g.uni[id(';')],12.5);
+    assert_eq!(g.uni[id('9')],37.5);assert_eq!(g.uni[id('0')],12.5);
+    let g=Ngrams::new(&en,&code,0.0,0,1.0,1.0);
+    assert_eq!(g.uni[id(',')],50.0);assert_eq!(g.uni[id(';')],0.0);
   }
   #[test]
   fn taps_only_on_entering_or_switching_nonbase_layers(){
@@ -524,6 +562,11 @@ mod tests{
       }
     }
     assert!(tested>100);
+    let home=76u8;
+    let top=66u8;
+    let zero=FIRST_DIGIT as usize;
+    assert!((p.effort_cost(zero,top)-t.eff[phys(top)]-p.zero_off_home_extra).abs()<1e-9);
+    assert_eq!(p.effort_cost(zero,home),t.eff[phys(home)]);
   }
   #[test]
   fn search_outputs_a_shape_aligned_valid_layout() {
@@ -548,6 +591,15 @@ mod tests{
     let before=p.total(&st);
     let again=p.search(&config,Some(st)).unwrap();
     assert!(p.total(&again)<=before+1e-8);
+    let dir=std::env::temp_dir().join(format!("p2anut-layers-output-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("layers-1.txt"),text(&again)).unwrap();
+    optimize(&dir,&config,&base,"1",&english,&code).unwrap();
+    let result=std::fs::read_to_string(dir.join("layers.txt")).unwrap();
+    let (b,result)=parse(&result).unwrap();
+    assert_eq!(b.slots,base.slots);
+    assert!(p.valid(&result)&&p.violations(&result)==0);
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
 }

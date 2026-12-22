@@ -261,6 +261,8 @@ pub struct SymbolsConfig {
   // 베이스 빈칸에 둔 기호의 추가 노력값 (같은 자리 노력값에 더함). 원샷 탭 비용(노력값 표의 가장 작은 값)보다 크면
   // 심볼 레이어가 모자랄 때만 씀
   pub base_slot_extra: f32,
+  // 숫자 0이 홈행이 아닐 때 누름 1회당 추가 노력값 (통합 레이어만).
+  pub zero_off_home_extra: f32,
   // 순서 있는 짝: 같은 줄에만. 한 손 안이면 떨어져 있어도 되고 첫 글자가 왼쪽, 양손에 나뉘면 좌우 대칭(같은 손가락)에
   // 첫 글자가 왼손. 순서 있는 짝과 없는 짝은 가리지 않고 모양이 같은 짝끼리 맞춤: 한 손 가로 짝은 같은 두 열(한 칸씩 넓은
   // 짝은 같은 줄에서 감쌀 때만), 한 손 세로 짝은 같은 두 줄, 양손 대칭 짝은 같은 열이나 같은 줄(꺾이면 바로 옆끼리만)
@@ -280,6 +282,7 @@ impl Default for SymbolsConfig {
   fn default() -> Self {
     Self {
       base_slot_extra: 3.0,
+      zero_off_home_extra: 0.5,
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
       loose_pairs: ["'\"", ":;", "/\\"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
@@ -296,6 +299,7 @@ impl SymbolsConfig {
       anyhow::bail!("[symbols] code_corpus_file and code_crates moved to [code] as corpus_file and crates");
     }
     if self.base_slot_extra < 0.0 { anyhow::bail!("symbols.base_slot_extra must be non-negative"); }
+    if !self.zero_off_home_extra.is_finite() || self.zero_off_home_extra < 0.0 { anyhow::bail!("symbols.zero_off_home_extra must be finite and non-negative"); }
     if self.steps == 0 { anyhow::bail!("symbols.steps must be > 0"); }
     let mut seen = String::new();
     for p in self.pairs.iter().chain(&self.loose_pairs) {
