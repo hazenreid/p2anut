@@ -1,7 +1,7 @@
-// 심볼 레이어용 코드 코퍼스: 키는 a–z(0..26), 공백(26), ASCII 기호 32개(27..59). 주석을 뺀 러스트 코드를 셈:
+// 심볼 레이어용 코드 코퍼스: 키는 a–z(0..26), 공백(26), ASCII 기호 32개(27..59), 숫자 10개(59..69). 주석을 뺀 러스트 코드를 셈:
 // - 글자는 소문자로 (Shift는 따로 세지 않음), 기호는 그대로 한 키
 // - 공백은 두 키 사이의 공백 하나만 셈. 연속 공백, 줄 처음·끝의 공백(들여쓰기 포함)은 세지 않고 연속을 끊음
-// - 숫자, 탭, 줄바꿈, 그 밖의 문자는 연속을 끊음
+// - 탭, 줄바꿈, 그 밖의 문자는 연속을 끊음
 // - 같은 키 연속은 그 쌍이 낀 트라이그램을 세지 않음 (글자 코퍼스와 같음). 빅그램도 글자는 세지 않지만, 기호는 셈
 //   (::, //, )) 등: 원샷 레이어 키를 누른 채로 이어 치는지 알려면 필요)
 // 심볼 레이어가 씀 (기호가 낀 n-gram). 글자 배열(code_share)용 코드 코퍼스는 위키 규칙으로 따로 셈 (code.rs)
@@ -12,13 +12,14 @@ pub const SYMBOLS: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 pub const NSYM: usize = 32;
 pub const SPACE: u8 = 26;
 pub const FIRST_SYM: u8 = 27;
-pub const KEYS: usize = FIRST_SYM as usize + NSYM;
+pub const FIRST_DIGIT: u8 = FIRST_SYM + NSYM as u8;
+pub const KEYS: usize = FIRST_DIGIT as usize + 10;
 
 // 코드 코퍼스 파일의 머리표와 세는 규칙의 버전 (규칙을 바꾸면 올림)
 pub const CODE_MAGIC: &[u8] = b"P2ANUT-CODE\0";
 // 2: 크레이트마다 본체 코드를 모두 읽고 같은 무게로 더함
 // 3: 기호의 같은 키 연속(::)도 빅그램으로 셈
-pub const CODE_VERSION: u32 = 4;
+pub const CODE_VERSION: u32 = 5; // 숫자와 숫자가 낀 n-gram 포함
 
 // 기호의 번호 (0..32)
 pub fn sym_index(ch: char) -> Option<usize> { SYMBOLS.find(ch).filter(|_| ch.is_ascii()) }
@@ -26,6 +27,7 @@ pub fn sym_index(ch: char) -> Option<usize> { SYMBOLS.find(ch).filter(|_| ch.is_
 // 바이트 하나의 키 번호 (글자는 대소문자 무관). 공백과 그 밖의 문자는 None
 fn key_of(b: u8) -> Option<u8> {
   if b.is_ascii_alphabetic() { return Some(b.to_ascii_lowercase() - b'a'); }
+  if b.is_ascii_digit() { return Some(FIRST_DIGIT + b - b'0'); }
   SYMBOLS.as_bytes().iter().position(|&s| s == b).map(|i| FIRST_SYM + i as u8)
 }
 
@@ -34,6 +36,7 @@ pub fn key_char(id: u8) -> char {
   match id {
     0..=25 => (b'a' + id) as char,
     SPACE => ' ',
+    FIRST_DIGIT..=68 => (b'0' + id - FIRST_DIGIT) as char,
     _ => SYMBOLS.as_bytes()[(id - FIRST_SYM) as usize] as char,
   }
 }
@@ -131,6 +134,7 @@ pub fn print_summary(stats: &CorpusStats) {
   let show = |c: char| if c == ' ' { '\u{2423}' } else { c };
   let mut bi: Vec<((char, char), u64)> = stats.bigrams.iter().filter(|((a, b), _)| sym(*a) || sym(*b)).map(|(&k, &n)| (k, n)).collect();
   bi.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+  println!("  digits: {}", ('0'..='9').map(|c| format!("{c} {:.2}", per(stats.letters.get(&c).copied().unwrap_or(0)))).collect::<Vec<_>>().join("  "));
   println!("  top bigrams: {}", bi.iter().take(20).map(|((a, b), n)| format!("{}{} {:.2}", show(*a), show(*b), per(*n))).collect::<Vec<_>>().join("  "));
 }
 
@@ -149,9 +153,9 @@ mod tests {
   #[test]
   fn keys_cover_letters_space_and_32_symbols() {
     assert_eq!(SYMBOLS.len(), NSYM);
-    assert_eq!(KEYS, 59);
+    assert_eq!(KEYS, 69);
     for id in 0..KEYS as u8 { assert_eq!(char_key(key_char(id)), Some(id)); }
-    assert_eq!((char_key('A'), char_key('1'), char_key('é')), (Some(0), None, None));
+    assert_eq!((char_key('A'), char_key('1'), char_key('é')), (Some(0), Some(FIRST_DIGIT + 1), None));
     assert_eq!(sym_index('('), Some(7));
     assert_eq!(sym_index('a'), None);
   }
@@ -159,19 +163,25 @@ mod tests {
   #[test]
   fn symbols_and_the_spaces_between_keys_are_counted() {
     let c = run("fn f<'a>(x: &'a str) -> Vec<u8> { x.len(); }");
-    // "u8> {"의 숫자에서 끊긴 뒤에도 "> "는 셈
+    // 숫자도 이어서 셈
     assert_eq!((bi(&c, "f<"), bi(&c, "<'"), bi(&c, "'a"), bi(&c, ": "), bi(&c, " &"), bi(&c, "->"), bi(&c, "> "), bi(&c, "()")), (1, 1, 2, 1, 1, 1, 2, 1));
     assert_eq!((tri(&c, "();"), tri(&c, "x.l"), tri(&c, " ->"), bi(&c, "u>")), (1, 1, 1, 0));
     assert_eq!(c.unigrams[id('\'')], 2);
   }
 
   #[test]
-  fn indentation_double_spaces_digits_and_line_ends_break() {
+  fn indentation_double_spaces_and_line_ends_break() {
     let c = run("    let x = y;\n  a  b 1 c\td\u{e9}e");
     // 들여쓰기는 세지 않고, 줄 안의 공백 하나는 셈
     assert_eq!((bi(&c, "t "), bi(&c, " x"), bi(&c, "= "), bi(&c, "y;")), (1, 1, 1, 1));
-    assert_eq!((bi(&c, ";a"), bi(&c, "a "), bi(&c, " b"), bi(&c, "b "), bi(&c, " c"), bi(&c, "cd"), bi(&c, "de")), (0, 0, 0, 0, 0, 0, 0));
-    assert_eq!(c.unigrams[SPACE as usize], 3);
+    assert_eq!((bi(&c, ";a"), bi(&c, "a "), bi(&c, " b"), bi(&c, "b "), bi(&c, " c"), bi(&c, "cd"), bi(&c, "de")), (0, 0, 0, 1, 1, 0, 0));
+    assert_eq!(c.unigrams[SPACE as usize], 5);
+  }
+
+  #[test]
+  fn numbers_and_neighboring_symbols_are_counted() {
+    let c = run("u32 1.5 0xFF 100%");
+    assert_eq!((bi(&c, "32"), bi(&c, "1."), bi(&c, ".5"), bi(&c, "00"), tri(&c, "u32"), tri(&c, "1.5")), (1, 1, 1, 1, 1, 1));
   }
 
   #[test]
@@ -197,3 +207,4 @@ mod tests {
     assert_eq!((s.letters[&'('], s.bigrams[&('(', 'y')], s.trigrams[&('t', '\'', 's')]), (1, 1, 1));
   }
 }
+

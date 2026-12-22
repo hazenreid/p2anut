@@ -108,6 +108,27 @@ impl Layout {
     }
   }
 
+  // The 24 outer positions contain space and exactly the letters outside rare_mask.
+  pub fn base_ok(&self, rare_mask: u32) -> bool {
+    self.key_count() == 24 && self.pos[crate::SPACE_ID as usize] != EMPTY
+      && self.slots.iter().enumerate().all(|(p, &id)| is_center_slot(p) == (id == EMPTY))
+      && (0..26).all(|id| (self.pos[id] == EMPTY) == (rare_mask & (1 << id) != 0))
+  }
+
+  pub fn make_random_outer(rare_mask: u32, excluded_homes: &[u32], min_diff: u32) -> Self {
+    let mut ids: Vec<u8> = (0..CHARS as u8).filter(|&id| rare_mask & (1 << id) == 0).collect();
+    assert_eq!(ids.len(), 24);
+    loop {
+      fastrand::shuffle(&mut ids);
+      let mut l = Self::new();
+      for (p, &id) in (0..ROWS * COLS).filter(|&p| !is_center_slot(p)).zip(&ids) {
+        l.slots[p] = id;
+        l.pos[id as usize] = p as u8;
+      }
+      if is_home_distinct(home_row_keys(&l), excluded_homes, min_diff) { return l; }
+    }
+  }
+
   // 배열 텍스트 읽기: 행마다 10칸, 글자는 a-z, 스페이스 키는 '_', 빈칸은 '.'. 공백은 무시 (print() 출력도 그대로 읽힘).
   // 빈 줄은 건너뛰고, 정확히 3행이어야 하며 각 키는 한 번씩만
   pub fn parse(text: &str) -> anyhow::Result<Self> {
@@ -718,3 +739,4 @@ mod tests {
     assert!(checked > 0);
   }
 }
+

@@ -27,7 +27,9 @@ use anyhow::Context;
 use rayon::prelude::*;
 use crate::config::{Config, SaParams, SymbolsConfig};
 use crate::corpus::CorpusStats;
-use crate::keycorpus::{self, FIRST_SYM, KEYS, NSYM, SPACE};
+use crate::keycorpus::{self, FIRST_SYM, FIRST_DIGIT, NSYM, SPACE};
+// Legacy single-layer scoring deliberately excludes digits.
+const KEYS: usize = FIRST_DIGIT as usize;
 use crate::layout::{Layout, CHARS, COLS, EMPTY, ROWS};
 use crate::precomp::{finger, Precomp};
 
@@ -43,18 +45,18 @@ const GROUP_PENALTY: f64 = 5.0;
 
 // 30칸 물리 위치의 비용 표 (비용 단위: 검지 홈 행 키 한 번 = 1). 배열 최적화의 Precomp에서 그대로 가져옴
 pub struct Tables {
-  eff: [f64; N],
-  sfb: Vec<f64>,
-  sc: Vec<f64>,
-  roll: Vec<f64>,
-  sfs: Vec<f64>,
-  ssc: Vec<f64>,
-  roll3: Vec<f64>,
-  xsfs: Vec<f64>,
-  xssc: Vec<f64>,
-  bg: Vec<f64>,
-  tg: Vec<f64>,
-  x: Vec<f64>,
+  pub(crate) eff: [f64; N],
+  pub(crate) sfb: Vec<f64>,
+  pub(crate) sc: Vec<f64>,
+  pub(crate) roll: Vec<f64>,
+  pub(crate) sfs: Vec<f64>,
+  pub(crate) ssc: Vec<f64>,
+  pub(crate) roll3: Vec<f64>,
+  pub(crate) xsfs: Vec<f64>,
+  pub(crate) xssc: Vec<f64>,
+  pub(crate) bg: Vec<f64>,
+  pub(crate) tg: Vec<f64>,
+  pub(crate) x: Vec<f64>,
 }
 
 impl Tables {
@@ -103,10 +105,10 @@ pub struct Ngrams {
   tri_of: Vec<Vec<u32>>,
 }
 
-fn is_sym(id: u8) -> bool { id >= FIRST_SYM }
+fn is_sym(id: u8) -> bool { (FIRST_SYM..FIRST_DIGIT).contains(&id) }
 
 // 빈도 상위부터 누적 비율이 coverage에 닿을 때까지 남김 (동률은 키 순)
-fn trim<K: Ord + Copy>(v: &mut Vec<(K, f64)>, coverage: f64) {
+pub(crate) fn trim<K: Ord + Copy>(v: &mut Vec<(K, f64)>, coverage: f64) {
   v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
   if coverage >= 1.0 { return; }
   let total: f64 = v.iter().map(|e| e.1).sum();
@@ -122,8 +124,8 @@ impl Ngrams {
     let mut tri: HashMap<(u8, u8, u8), f64> = HashMap::new();
     let letters: u64 = stats.letters.iter().filter(|(c, _)| c.is_ascii_lowercase()).map(|(_, n)| n).sum();
     let f = 100.0 / letters.max(1) as f64;
-    let key = keycorpus::char_key;
-    for (&c, &n) in &stats.letters { if let Some(k) = key(c) { uni[k as usize] += n as f64 * f; } }
+    let key = |c| keycorpus::char_key(c).filter(|&k| k < FIRST_DIGIT);
+    for (&c, &n) in &stats.letters { if let Some(k) = key(c).filter(|&k| k < FIRST_DIGIT) { uni[k as usize] += n as f64 * f; } }
     for (&(a, b), &n) in &stats.bigrams {
       // 같은 기호 연속(::)도 둠: 비용은 없지만 레이어 키를 누른 채로 이어 치는 횟수에 들어감
       if let (Some(x), Some(y)) = (key(a), key(b)) && (x != y || is_sym(x)) && (is_sym(x) || is_sym(y)) { *bi.entry((x, y)).or_default() += n as f64 * f; }
@@ -218,7 +220,7 @@ impl Breakdown {
 
 // 짝을 놓을 수 있는 칸 (심볼 레이어 칸 번호 = 위치): 한 손 같은 줄(떨어져 있어도 됨)과 좌우 대칭(양손 같은 손가락·같은 줄).
 // 순서 있는 짝은 첫 글자가 왼쪽·왼손인 방향만. 순서 없는 짝은 한 손 같은 열(떨어져 있어도 됨)도 되고 두 방향 모두
-fn placements(ordered: bool) -> Vec<(u8, u8)> {
+pub(crate) fn placements(ordered: bool) -> Vec<(u8, u8)> {
   let at = |r: usize, c: usize| (r * COLS + c) as u8;
   let left = |c: usize| c < COLS / 2;
   let mut v: Vec<(u8, u8)> = Vec::new();
@@ -308,7 +310,7 @@ fn mirror_violations(ks: &[(usize, usize)]) -> usize {
 }
 
 // 짝 맞춤 규칙: 모양마다 어긴 쌍 수 [한 손 가로, 한 손 세로 (모두 같은 두 줄), 양손 대칭]
-fn shape_violations(places: &[(usize, usize)]) -> [usize; 3] {
+pub(crate) fn shape_violations(places: &[(usize, usize)]) -> [usize; 3] {
   let mut row_ks = [(0usize, 0usize, (0usize, 0usize)); NSYM / 2];
   let mut col_ks = [(0usize, 0usize); NSYM / 2];
   let mut mir_ks = [(0usize, 0usize); NSYM / 2];
@@ -1136,3 +1138,4 @@ mod tests {
     assert!(parse_text(&lines[..4].join("\n")).is_err());
   }
 }
+

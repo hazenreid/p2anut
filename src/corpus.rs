@@ -37,10 +37,20 @@ fn index_lists(members: impl Iterator<Item = Vec<u8>>) -> (Vec<usize>, [usize; C
 impl CorpusArrays {
   // 빈도 최하위 n글자의 id 비트마스크 (동률은 id 순). n = 0이면 0 (제약 없음)
   pub fn rare_mask(&self, n: usize) -> u32 {
-    let mut ids: Vec<usize> = (0..self.keys.len()).collect();
+    let mut ids: Vec<usize> = (0..26).collect();
     ids.sort_by_key(|&i| (self.freq[i], i));
     ids.iter().take(n).fold(0, |m, &i| m | 1 << i)
   }
+  // Keep stable character IDs and original unigram frequencies/normalization,
+  // but remove n-grams that cannot be entered directly on the 24-key base.
+  pub fn exclude_ngrams(&mut self, mask: u32) {
+    let keep = |id: u8| mask & (1 << id) == 0;
+    self.nz_bigrams.retain(|&(a,b,_)| keep(a) && keep(b));
+    self.nz_trigrams.retain(|&(a,b,c,_)| keep(a) && keep(b) && keep(c));
+    (self.bigram_flat, self.bigram_offsets) = index_lists(self.nz_bigrams.iter().map(|&(a,b,_)| vec![a,b]));
+    (self.trigram_flat, self.trigram_offsets) = index_lists(self.nz_trigrams.iter().map(|&(a,b,c,_)| vec![a,b,c]));
+  }
+
 }
 
 const CORPUS_MAGIC: &[u8] = b"P2ANUT-CORPUS\0";
@@ -446,3 +456,4 @@ mod tests {
     assert!(g.bigram_offsets[27] > g.bigram_offsets[26]);
   }
 }
+
