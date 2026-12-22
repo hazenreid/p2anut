@@ -109,8 +109,8 @@ pub fn evaluate(arrays: &CorpusArrays, c: &Config, cands: &[Layout], base: usize
   for (i, &t) in totals.iter().enumerate() { if t > totals[winner] { winner = i; } }
   let rival = totals.iter().enumerate().filter(|&(i, &t)| i != base && t > PENALTY_SCORE).map(|(_, &t)| t).max();
   let rival_lead = rival.map(|t| cost_per_100(totals[base]) - cost_per_100(t));
-  let o = Optimizer::new(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask);
   let start = cands[base];
+  let o = if start.key_count() == 24 { Optimizer::new_outer(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask) } else { Optimizer::new(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask) };
   let descended = o.descend(start);
   let moved = (0..arrays.keys.len()).filter(|&i| descended.pos[i] != start.pos[i]).map(|i| shown(arrays.keys[i])).collect();
   Outcome { winner, rival_lead, descended, moved, gain: cost_per_100(totals[base]) - cost_per_100(descended.total) }
@@ -377,7 +377,7 @@ mod tests {
   fn evaluate_reports_no_change_at_a_local_optimum() {
     let arrays = test_util::stats().to_arrays();
     let c = config();
-    let mask = arrays.rare_mask(c.center_rare);
+    let mask = arrays.rare_mask(3);
     let (p, n) = scoring(&arrays, &c);
     let o = Optimizer::new(arrays.clone(), &p, &n, 1, 1, c.sa.clone(), mask);
     let opt = o.descend(Layout::make_random_centered(&arrays.keys, mask, &[], 0));
@@ -458,3 +458,4 @@ mod tests {
     assert_eq!(kept.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a", "b"]);
   }
 }
+

@@ -1,0 +1,528 @@
+// Joint optimization of the 24-key base and its two one-shot layers.
+// Numeric and paired-symbol groups move atomically; all other movable keys are
+// evaluated with the original physical cost tables and layer-transition costs.
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use std::path::Path;
+use crate::{config::Config, corpus::CorpusStats, keycorpus::{self, FIRST_DIGIT, FIRST_SYM, KEYS, SPACE}, layout::{Layout, EMPTY, is_center_slot}, symbols::{self, Tables}};
+
+const N: usize = 30;
+const ALL: usize = 90;
+const BASE: usize = 0;
+const RAISE: usize = 1;
+const LOWER: usize = 2;
+const GROUP_PENALTY: f64 = 5.0;
+const CONTROLS: [(usize, &str); 8] = [(70, "LEFT"), (71, "DOWN"), (72, "UP"), (73, "RIGHT"), (80, "TAB"), (81, "BSPC"), (82, "ESC"), (83, "ENT")];
+
+fn layer(loc: u8) -> usize { loc as usize / N }
+fn phys(loc: u8) -> usize { loc as usize % N }
+fn is_symbol(k: u8) -> bool { (FIRST_SYM..FIRST_DIGIT).contains(&k) }
+fn is_digit(k: u8) -> bool { (FIRST_DIGIT..KEYS as u8).contains(&k) }
+fn control(loc: usize) -> Option<&'static str> { CONTROLS.iter().find(|&&(p, _)| p == loc).map(|&(_, name)| name) }
+fn tapped(a: u8, b: u8) -> bool { layer(b) != BASE && layer(a) != layer(b) }
+fn held(a: u8, b: u8) -> bool { layer(b) != BASE && layer(a) == layer(b) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
+  grid: [u8; ALL],
+  loc: [u8; KEYS],
+}
+impl State {
+  fn from_grid(grid: [u8; ALL]) -> Result<Self> {
+    let mut loc = [EMPTY; KEYS];
+    for (p, &id) in grid.iter().enumerate() {
+      if id == EMPTY { continue; }
+      anyhow::ensure!((id as usize) < KEYS, "invalid key id {id}");
+      anyhow::ensure!(loc[id as usize] == EMPTY, "duplicate key {:?}", keycorpus::key_char(id));
+      loc[id as usize] = p as u8;
+    }
+    anyhow::ensure!(loc.iter().all(|&p| p != EMPTY), "layout is missing one or more printable keys");
+    Ok(Self { grid, loc })
+  }
+}
+
+#[derive(Clone)]
+struct Pair {
+  ids: [u8; 2],
+  places: Vec<[u8; 2]>,
+}
+
+// Every connected choice of ten out of twelve positions on the right hand of
+// Lower. 1..9 increase left-to-right, and the row direction can be reversed.
+// Zero can take any position in the selected shape.
+fn number_shapes() -> Vec<[u8; 10]> {
+  let cells: Vec<u8> = (0..3).flat_map(|r| (6..10).map(move |c| (LOWER*N + r*10 + c) as u8)).collect();
+  let mut result = Vec::new();
+  for a in 0..cells.len() {
+    for b in a+1..cells.len() {
+      let shape: Vec<u8> = cells.iter().enumerate().filter(|(i, _)| *i != a && *i != b).map(|(_, &p)| p).collect();
+      let adjacent = |p: u8, q: u8| {
+        let (p, q) = (phys(p), phys(q));
+        (p/10).abs_diff(q/10) + (p%10).abs_diff(q%10) == 1
+      };
+      let mut seen = vec![shape[0]];
+      let mut i = 0;
+      while i < seen.len() {
+        let p = seen[i];
+        for &q in &shape { if adjacent(p,q) && !seen.contains(&q) { seen.push(q); } }
+        i += 1;
+      }
+      if seen.len() != 10 { continue; }
+      for &zero in &shape {
+        for reverse in [false, true] {
+          let mut rest: Vec<u8> = shape.iter().copied().filter(|&p| p != zero).collect();
+          if reverse { rest.sort_unstable_by_key(|&p| (2-phys(p)/10, phys(p)%10)); }
+          let mut loc = [zero; 10];
+          loc[1..].copy_from_slice(&rest);
+          result.push(loc);
+        }
+      }
+    }
+  }
+  result.sort_unstable();
+  result.dedup();
+  result
+}
+
+#[derive(Clone)]
+struct Gram { keys: [u8; 3], len: usize, weight: f64 }
+struct Ngrams {
+  uni: [f64; KEYS],
+  grams: Vec<Gram>,
+  of: [Vec<usize>; KEYS],
+}
+impl Ngrams {
+  fn new(english: &CorpusStats, code: &CorpusStats, share: f64, rare: u32, bigram: f64, trigram: f64) -> Self {
+    // Alphabet frequencies follow the same configured language/code mix.
+    // With code_share=0 the alphabet is English-only, but code still provides
+    // symbol/digit events (normalized per 100 letters) for meaningful placement.
+    let mut stats = english.mixed(code, share);
+    if share == 0.0 {
+      let c = english.mixed(code, 1.0);
+      let special = |ch: char| ch.is_ascii_punctuation() || ch.is_ascii_digit();
+      stats.letters.extend(c.letters.into_iter().filter(|(x, _)| special(*x)));
+      stats.bigrams.extend(c.bigrams.into_iter().filter(|((a,b), _)| special(*a) || special(*b)));
+      stats.trigrams.extend(c.trigrams.into_iter().filter(|((a,b,c), _)| special(*a) || special(*b) || special(*c)));
+    }
+    let movable = |id: u8| id >= FIRST_SYM || (id < 26 && rare & (1 << id) != 0);
+    let denom = stats.letters.iter().filter(|(c, _)| c.is_ascii_lowercase()).map(|(_, &n)| n as f64).sum::<f64>().max(1.0);
+    let scale = 100.0 / denom;
+    let mut uni = [0.0; KEYS];
+    for (&ch, &n) in &stats.letters {
+      if let Some(id) = keycorpus::char_key(ch).filter(|&id| movable(id)) { uni[id as usize] += n as f64 * scale; }
+    }
+    let mut bi = Vec::new();
+    let mut tri = Vec::new();
+    for (&(a,b), &n) in &stats.bigrams {
+      if let (Some(a), Some(b)) = (keycorpus::char_key(a), keycorpus::char_key(b)) {
+        if movable(a) || movable(b) { bi.push(([a,b,0], n as f64 * scale)); }
+      }
+    }
+    for (&(a,b,c), &n) in &stats.trigrams {
+      if let (Some(a), Some(b), Some(c)) = (keycorpus::char_key(a), keycorpus::char_key(b), keycorpus::char_key(c)) {
+        if movable(a) || movable(b) || movable(c) { tri.push(([a,b,c], n as f64 * scale)); }
+      }
+    }
+    symbols::trim(&mut bi, bigram);
+    symbols::trim(&mut tri, trigram);
+    let grams: Vec<Gram> = bi.into_iter().map(|(keys,weight)| Gram {keys,len:2,weight})
+      .chain(tri.into_iter().map(|(keys,weight)| Gram {keys,len:3,weight})).collect();
+    let mut of: [Vec<usize>; KEYS] = std::array::from_fn(|_| Vec::new());
+    for (i, g) in grams.iter().enumerate() {
+      for &id in &g.keys[..g.len] {
+        if movable(id) && of[id as usize].last() != Some(&i) { of[id as usize].push(i); }
+      }
+    }
+    Self { uni, grams, of }
+  }
+}
+
+struct Work { mark: Vec<u32>, stamp: u32 }
+impl Work { fn new(n: usize) -> Self { Self { mark: vec![0;n], stamp:0 } } }
+
+struct Problem<'a> {
+  base: &'a Layout,
+  rare: u32,
+  g: &'a Ngrams,
+  t: &'a Tables,
+  tap_cost: f64,
+  base_extra: f64,
+  slots: Vec<u8>,
+  pairs: Vec<Pair>,
+  paired: [bool; KEYS],
+  shapes: Vec<[u8;10]>,
+}
+
+impl<'a> Problem<'a> {
+  fn new(base: &'a Layout, g: &'a Ngrams, t: &'a Tables, config: &Config) -> Result<Self> {
+    let rare = (0..26).filter(|&i| base.pos[i] == EMPTY).fold(0u32, |mask,i| mask | 1<<i);
+    anyhow::ensure!(base.base_ok(rare) && rare.count_ones() == 3, "expected 24 outer base keys");
+    let slots: Vec<u8> = (0..ALL).filter(|&p| {
+      if p < N { is_center_slot(p) }
+      else { !is_center_slot(p % N) && control(p).is_none() }
+    }).map(|p| p as u8).collect();
+    let mut pairs = Vec::new();
+    let mut paired = [false;KEYS];
+    for (list, ordered) in [(&config.symbols.pairs, true), (&config.symbols.loose_pairs, false)] {
+      for pair in list {
+        let v: Vec<u8> = pair.chars().map(|c| keycorpus::char_key(c).filter(|&id| is_symbol(id)).context("invalid symbol pair")).collect::<Result<_>>()?;
+        anyhow::ensure!(v.len()==2 && v[0]!=v[1] && !paired[v[0] as usize] && !paired[v[1] as usize], "invalid or duplicate pair {pair}");
+        let ids = [v[0],v[1]];
+        for &id in &ids { paired[id as usize] = true; }
+        let mut places = Vec::new();
+        for l in [RAISE,LOWER] {
+          for (a,b) in symbols::placements(ordered) {
+            let p = [(l*N) as u8+a,(l*N) as u8+b];
+            if p.iter().all(|loc| slots.contains(loc)) { places.push(p); }
+          }
+        }
+        anyhow::ensure!(!places.is_empty(), "no legal placement for {pair}");
+        pairs.push(Pair {ids,places});
+      }
+    }
+    let tap_cost = t.eff.iter().copied().fold(f64::INFINITY, f64::min);
+    Ok(Self {base,rare,g,t,tap_cost,base_extra:f64::from(config.symbols.base_slot_extra),slots,pairs,paired,shapes:number_shapes()})
+  }
+
+  fn allowed(&self, p: u8, id: u8) -> bool {
+    if id == EMPTY { return layer(p) == BASE; }
+    match layer(p) {
+      BASE => is_symbol(id) && !self.paired[id as usize],
+      RAISE => is_symbol(id) || (id < 26 && self.rare & (1 << id) != 0),
+      LOWER => is_symbol(id) || (is_digit(id) && phys(p)%10 >= 6),
+      _ => false,
+    }
+  }
+
+  fn valid(&self, st: &State) -> bool {
+    if !self.base.slots.iter().enumerate().all(|(p,&id)| id == EMPTY || st.grid[p] == id) { return false; }
+    for p in 0..ALL {
+      if self.slots.contains(&(p as u8)) {
+        if !self.allowed(p as u8,st.grid[p]) { return false; }
+      } else if p>=N && st.grid[p]!=EMPTY { return false; }
+    }
+    let digits: [u8;10] = std::array::from_fn(|i| st.loc[FIRST_DIGIT as usize+i]);
+    self.shapes.binary_search(&digits).is_ok()
+      && self.pairs.iter().all(|p| p.places.contains(&p.ids.map(|id| st.loc[id as usize])))
+  }
+
+  fn violations(&self, st:&State) -> usize {
+    // Identical alignment rules from symbols.rs, independently per layer.
+    [RAISE, LOWER].into_iter().map(|l| {
+      let p: Vec<(usize,usize)> = self.pairs.iter().filter_map(|p| {
+        let [a,b] = p.ids.map(|id| st.loc[id as usize]);
+        (layer(a)==l).then_some((phys(a),phys(b)))
+      }).collect();
+      symbols::shape_violations(&p).into_iter().sum::<usize>()
+    }).sum()
+  }
+
+  fn initial(&self, rng:&mut fastrand::Rng) -> Result<State> {
+    for _ in 0..256 {
+      let mut grid = [EMPTY;ALL];
+      grid[..N].copy_from_slice(&self.base.slots);
+      let digits = self.shapes[rng.usize(..self.shapes.len())];
+      for (i,&p) in digits.iter().enumerate() { grid[p as usize]=FIRST_DIGIT+i as u8; }
+      let mut ok=true;
+      for pair in &self.pairs {
+        let free:Vec<_>=pair.places.iter().filter(|pp| pp.iter().all(|&p| grid[p as usize]==EMPTY)).collect();
+        if free.is_empty() {ok=false;break;}
+        let place = free[rng.usize(..free.len())];
+        for i in 0..2 { grid[place[i] as usize]=pair.ids[i]; }
+      }
+      if !ok { continue; }
+      let mut rr:Vec<u8>=self.slots.iter().copied().filter(|&p| layer(p)==RAISE && grid[p as usize]==EMPTY).collect();
+      rng.shuffle(&mut rr);
+      let rare:Vec<u8>=(0..26).filter(|&i| self.rare & (1<<i)!=0).collect();
+      if rr.len()<rare.len() {continue;}
+      for (&p,id) in rr.iter().zip(rare) {grid[p as usize]=id;}
+      // The single spare slot is always a base inner position.
+      let inner:Vec<u8>=self.slots.iter().copied().filter(|&p| layer(p)==BASE).collect();
+      let blank=inner[rng.usize(..inner.len())];
+      let mut free:Vec<_>=self.slots.iter().copied().filter(|&p| p!=blank && grid[p as usize]==EMPTY).collect();
+      let mut rest:Vec<_>=(FIRST_SYM..FIRST_DIGIT).filter(|&id| !self.paired[id as usize]).collect();
+      if free.len()!=rest.len(){continue;}
+      rng.shuffle(&mut free);rng.shuffle(&mut rest);
+      for (p,id) in free.into_iter().zip(rest){grid[p as usize]=id;}
+      let st=State::from_grid(grid)?;
+      if self.valid(&st){return Ok(st);}
+    }
+    anyhow::bail!("cannot initialize a legal layer layout; check pair constraints")
+  }
+
+  // Move a whole group, relocating displaced singles into the vacated cells.
+  // Digits or paired symbols may only be displaced as part of an explicit group.
+  fn relocate(&self, st:&State, ids:&[u8], dest:&[u8]) -> Option<State> {
+    let old:Vec<u8>=ids.iter().map(|&id| st.loc[id as usize]).collect();
+    if old==dest{return None;}
+    let vacant:Vec<u8>=old.iter().copied().filter(|p| !dest.contains(p)).collect();
+    let displaced:Vec<u8>=dest.iter().copied().filter(|p| !old.contains(p)).map(|p|st.grid[p as usize]).collect();
+    if vacant.len()!=displaced.len() || displaced.iter().any(|&id| id!=EMPTY && (is_digit(id) || self.paired[id as usize])) {return None;}
+    if ids.iter().zip(dest).any(|(&id,&p)|!self.allowed(p,id)){return None;}
+    // Usually only one or two cells are displaced. Match the new vacancies
+    // against allowed layer types instead of rejecting a valid permutation.
+    let mut assignments=vec![EMPTY;vacant.len()];
+    fn assign(p:&Problem<'_>, v:&[u8], d:&[u8], used:u16, i:usize, a:&mut [u8])->bool {
+      if i==v.len(){return true;}
+      for (j,&id) in d.iter().enumerate(){
+        if used & (1<<j)==0 && p.allowed(v[i],id){
+          a[i]=id;
+          if assign(p,v,d,used|(1<<j),i+1,a){return true;}
+        }
+      } false
+    }
+    if !assign(self,&vacant,&displaced,0,0,&mut assignments){return None;}
+    let mut grid=st.grid;
+    for &p in &old {grid[p as usize]=EMPTY;}
+    for (&id,&p) in ids.iter().zip(dest){grid[p as usize]=id;}
+    for (&id,&p) in assignments.iter().zip(&vacant){grid[p as usize]=id;}
+    State::from_grid(grid).ok()
+  }
+
+  fn propose(&self, st:&State, rng:&mut fastrand::Rng) -> Option<State> {
+    let r=rng.f64();
+    if r<0.72 || (self.pairs.is_empty() && r<0.9) {
+      let a=self.slots[rng.usize(..self.slots.len())];let b=self.slots[rng.usize(..self.slots.len())];
+      if a==b{return None;}
+      let x=st.grid[a as usize];let y=st.grid[b as usize];
+      if [x,y].iter().any(|&id|id!=EMPTY&&(is_digit(id)||self.paired[id as usize])) || !self.allowed(a,y)||!self.allowed(b,x){return None;}
+      let mut grid=st.grid;grid.swap(a as usize,b as usize);
+      return State::from_grid(grid).ok();
+    }
+    if r<0.90 && !self.pairs.is_empty() {
+      let pair=&self.pairs[rng.usize(..self.pairs.len())];
+      if r<0.86 || self.pairs.len()<2 {
+        return self.relocate(st,&pair.ids,&pair.places[rng.usize(..pair.places.len())]);
+      }
+      let other=&self.pairs[rng.usize(..self.pairs.len())];
+      if pair.ids==other.ids{return None;}
+      let fit=|p:&Pair,loc:[u8;2]| {
+        let rev=[loc[1],loc[0]];
+        if p.places.contains(&loc){Some(loc)}else if p.places.contains(&rev){Some(rev)}else{None}
+      };
+      let p=fit(pair,other.ids.map(|id|st.loc[id as usize]))?;
+      let q=fit(other,pair.ids.map(|id|st.loc[id as usize]))?;
+      return self.relocate(st,&[pair.ids[0],pair.ids[1],other.ids[0],other.ids[1]],&[p[0],p[1],q[0],q[1]]);
+    }
+    let digits:[u8;10]=std::array::from_fn(|i|FIRST_DIGIT+i as u8);
+    self.relocate(st,&digits,&self.shapes[rng.usize(..self.shapes.len())])
+  }
+
+  fn uni_cost(&self,st:&State,id:usize)->f64 {
+    let p=st.loc[id];
+    self.g.uni[id]*(self.t.eff[phys(p)]+if layer(p)==BASE{self.base_extra}else{self.tap_cost})
+  }
+  fn gram_cost(&self,st:&State,g:&Gram)->f64 {
+    let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);
+    let i=phys(a)*N+phys(b);
+    if g.len==2 {
+      g.weight*((if tapped(a,b){self.t.x[i]}else{self.t.bg[i]})-(if held(a,b){self.tap_cost}else{0.0}))
+    }else if tapped(a,b)||tapped(b,c){0.0}else{g.weight*self.t.tg[i*N+phys(c)]}
+  }
+  fn total(&self,st:&State)->f64 {
+    (0..KEYS).map(|id|self.uni_cost(st,id)).sum::<f64>()+self.g.grams.iter().map(|g|self.gram_cost(st,g)).sum::<f64>()
+  }
+  fn delta(&self,old:&State,new:&State,w:&mut Work)->f64 {
+    w.stamp=w.stamp.wrapping_add(1);
+    if w.stamp==0{w.mark.fill(0);w.stamp=1;}
+    let mut cost=0.0;
+    for id in 0..KEYS {
+      if old.loc[id]==new.loc[id]{continue;}
+      cost+=self.uni_cost(new,id)-self.uni_cost(old,id);
+      for &i in &self.g.of[id] {
+        if w.mark[i]!=w.stamp {
+          w.mark[i]=w.stamp;
+          cost+=self.gram_cost(new,&self.g.grams[i])-self.gram_cost(old,&self.g.grams[i]);
+        }
+      }
+    }cost
+  }
+
+  fn anneal(&self,mut st:State,rng:&mut fastrand::Rng,steps:usize)->Option<(f64,State)> {
+    let mut w=Work::new(self.g.grams.len());
+    let mut cost=self.total(&st);
+    let mut viol=self.violations(&st);
+    let mut best=(viol==0).then_some((cost,st));
+    for i in 0..steps {
+      if i%4096==0 && crate::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed){break;}
+      let Some(next)=self.propose(&st,rng)else{continue;};
+      let d=self.delta(&st,&next,&mut w);
+      let v=if self.pairs.iter().any(|p|p.ids.iter().any(|&id|st.loc[id as usize]!=next.loc[id as usize])){self.violations(&next)}else{viol};
+      let df=d+GROUP_PENALTY*(v as f64-viol as f64);
+      let temp=3.0f64*(0.0005f64/3.0).powf(i as f64/steps.max(1) as f64);
+      if df<=0.0 || rng.f64()<(-df/temp).exp(){
+        st=next;cost+=d;viol=v;
+        if v==0 && best.as_ref().is_none_or(|(b,_)|cost<*b-1e-9){best=Some((cost,st));}
+      }
+    }
+    best.map(|(_,s)|(self.total(&s),s))
+  }
+  fn search(&self,config:&Config,seed:Option<State>)->Result<State> {
+    let sa=&config.sa;
+    let mut starts=0;
+    let mut hits=0;
+    let mut best=seed.filter(|s|self.valid(s)&&self.violations(s)==0).map(|s|(self.total(&s),s));
+    let start=std::time::Instant::now();
+    while starts<sa.max_starts {
+      let seeds:Vec<_>=(0..sa.starts_per_batch.min(sa.max_starts-starts)).map(|_|fastrand::u64(..)).collect();
+      let initial=if starts==0{seed}else{None};
+      let results:Vec<Result<Option<(f64,State)>>>=seeds.par_iter().enumerate().map(|(i,&s)|{
+        let mut rng=fastrand::Rng::with_seed(s);
+        let st=if i==0 && initial.is_some(){initial.unwrap()}else{self.initial(&mut rng)?};
+        Ok(self.anneal(st,&mut rng,config.symbols.steps))
+      }).collect();
+      for r in results {
+        starts+=1;
+        if let Some((c,s))=r? {
+          match best {
+            Some((b,_)) if c>b+1e-8=>{},
+            Some((b,_)) if (c-b).abs()<=1e-8=>hits+=1,
+            _=>{best=Some((c,s));hits=1;}
+          }
+        }
+      }
+      println!("[Layers] {starts} starts, best {:.3} x{hits} ({:.1}s)",best.map_or(f64::NAN,|b|b.0),start.elapsed().as_secs_f32());
+      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed)||hits>=sa.stop_after_hits{break;}
+    }
+    best.map(|(_,s)|s).context("no valid layer layout found; increase search steps or check pair constraints")
+  }
+
+  fn report(&self,st:&State) {
+    let mut effort=0.0;let mut taps=0.0;let mut sfb=0.0;let mut scissors=0.0;let mut roll=0.0;
+    let mut tap_count=[0.0;3];
+    for id in 0..KEYS {
+      let p=st.loc[id];let f=self.g.uni[id];
+      effort+=f*(self.t.eff[phys(p)]+if layer(p)==BASE{self.base_extra}else{0.0});
+      if layer(p)!=BASE{tap_count[layer(p)]+=f;taps+=f*self.tap_cost;}
+    }
+    for g in &self.g.grams{
+      let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);let i=phys(a)*N+phys(b);let w=g.weight;
+      if g.len==2{
+        if held(a,b){tap_count[layer(b)]-=w;taps-=w*self.tap_cost;}
+        if tapped(a,b){sfb+=w*self.t.xsfs[i];scissors+=w*self.t.xssc[i];}
+        else{sfb+=w*self.t.sfb[i];scissors+=w*self.t.sc[i];roll+=w*self.t.roll[i];}
+      }else if !tapped(a,b)&&!tapped(b,c){
+        let j=i*N+phys(c);sfb+=w*self.t.sfs[j];scissors+=w*self.t.ssc[j];roll+=w*self.t.roll3[j];
+      }
+    }
+    println!("cost={:.3} effort={effort:.3} taps={taps:.3} sfb={sfb:.3} scissors={scissors:.3} rolling={:.3} (per 100 letters, movable-key events)",self.total(st),-roll);
+    println!("layer taps: raise={:.2} lower={:.2}; pair alignment violations={}",tap_count[RAISE],tap_count[LOWER],self.violations(st));
+  }
+}
+
+fn text(st:&State)->String {
+  let mut out=String::new();
+  for (l,name) in ["BASE","RAISE","LOWER"].iter().enumerate(){
+    out.push_str(name);out.push('\n');
+    for r in 0..3{
+      let row:Vec<String>=(0..10).map(|c|{
+        let p=l*N+r*10+c;let id=st.grid[p];
+        if let Some(k)=control(p){k.into()}else if id==EMPTY{"·".into()}else if id==SPACE{"␣".into()}else{keycorpus::key_char(id).to_string()}
+      }).collect();
+      out.push_str(&row.join(" "));out.push('\n');
+    }
+  }
+  out
+}
+fn parse(s:&str)->Result<(Layout,State)> {
+  let lines:Vec<_>=s.lines().filter(|l|!l.trim().is_empty()).collect();
+  anyhow::ensure!(lines.len()==12,"expected BASE, RAISE, LOWER with three rows each");
+  let mut grid=[EMPTY;ALL];let mut base_text=String::new();
+  for (l,name) in ["BASE","RAISE","LOWER"].iter().enumerate() {
+    anyhow::ensure!(lines[l*4].trim()==*name,"expected {name}");
+    for r in 0..3{
+      let keys:Vec<_>=lines[l*4+r+1].split_whitespace().collect();
+      anyhow::ensure!(keys.len()==10,"expected ten slots per row");
+      for (c,&token) in keys.iter().enumerate(){
+        let p=l*N+r*10+c;
+        if let Some(k)=control(p){anyhow::ensure!(token==k,"expected fixed control {k}");continue;}
+        let id=if token=="·"{EMPTY}else if token=="␣"{SPACE}else{
+          let mut chars=token.chars();let ch=chars.next().context("empty token")?;
+          anyhow::ensure!(chars.next().is_none(),"invalid key token {token}");
+          keycorpus::char_key(ch).context("invalid printable key")?
+        };
+        grid[p]=id;
+        if l==BASE{base_text.push(if id<26{keycorpus::key_char(id)}else if id==SPACE{'_'}else{'.'});}
+      }
+      if l==BASE{base_text.push('\n');}
+    }
+  }
+  Ok((Layout::parse(&base_text)?,State::from_grid(grid)?))
+}
+pub fn optimize(dir:&Path,config:&Config,base:&Layout,label:&str,english:&CorpusStats,code:&CorpusStats)->Result<()> {
+  let rare=(0..26).filter(|&i|base.pos[i]==EMPTY).fold(0u32,|m,i|m|1<<i);
+  let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
+  let t=Tables::new(config);
+  let p=Problem::new(base,&g,&t,config)?;
+  let out=dir.join(format!("layers-{label}.txt"));
+  let seed=std::fs::read_to_string(&out).ok().and_then(|s|parse(&s).ok()).filter(|(b,s)| b.slots==base.slots&&p.valid(s)&&p.violations(s)==0).map(|(_,s)|s);
+  let st=p.search(config,seed)?;
+  anyhow::ensure!(p.valid(&st)&&p.violations(&st)==0,"optimizer returned an invalid layout");
+  let result=text(&st);
+  print!("{result}");p.report(&st);
+  let tmp=out.with_extension("txt.tmp");std::fs::write(&tmp,result)?;std::fs::rename(&tmp,&out)?;
+  println!("[Layers] saved {}",out.display());Ok(())
+}
+pub fn score_files(config:&Config,files:&[String],english:&CorpusStats,code:&CorpusStats,rare:u32)->Result<()> {
+  anyhow::ensure!(!files.is_empty(),"usage: <result_path> layers-score <layers_file>...");
+  let t=Tables::new(config);
+  let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
+  for f in files {
+    let (base,st)=parse(&std::fs::read_to_string(f).with_context(||format!("reading {f}"))?)?;
+    anyhow::ensure!(base.base_ok(rare),"{f}: base does not match current rare letters");
+    let p=Problem::new(&base,&g,&t,config)?;
+    anyhow::ensure!(p.valid(&st)&&p.violations(&st)==0,"{f}: placement or pair-rule violation");
+    println!("[{f}]");print!("{}",text(&st));p.report(&st);
+  } Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+  use super::*;
+  fn cfg()->Config{crate::config::load_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/config.toml"))).unwrap()}
+  #[test]
+  fn shapes_have_ordered_digits_and_free_zero(){
+    let s=number_shapes();assert!(!s.is_empty()&&s.len()<=1320);
+    for p in s{
+      assert!(p.iter().all(|&x|layer(x)==LOWER&&phys(x)%10>=6));
+      let mut v=p.to_vec();v.sort_unstable();v.dedup();assert_eq!(v.len(),10);
+      let forward=|a:u8,b:u8|phys(a)<phys(b);
+      let reverse=|a:u8,b:u8| (2-phys(a)/10,phys(a)%10)<(2-phys(b)/10,phys(b)%10);
+      assert!(p[1..].windows(2).all(|w|forward(w[0],w[1]))||p[1..].windows(2).all(|w|reverse(w[0],w[1])));
+    }
+  }
+  #[test]
+  fn taps_only_on_entering_or_switching_nonbase_layers(){
+    assert!(!tapped(0,1));assert!(tapped(0,30));assert!(!tapped(30,31));assert!(tapped(30,60));assert!(tapped(60,30));assert!(!tapped(60,0));
+    assert!(held(30,31));assert!(!held(30,60));assert!(!held(0,1));
+  }
+  #[test]
+  fn moves_preserve_slots_groups_and_delta(){
+    let config=cfg();let english=crate::test_util::stats();
+    let mut code=keycorpus::KeyCorpus::new();
+    keycorpus::count_text(b"fn xyz(v:u32)->Vec<u8>{let q=1.5; x::y[0]; z++;}",&mut code);
+    let code=code.into_stats();
+    let rare=english.to_arrays().rare_mask(3);
+    let base=Layout::make_random_outer(rare,&[],0);
+    let g=Ngrams::new(&english,&code,0.25,rare,1.0,1.0);
+    let t=Tables::new(&config);
+    let p=Problem::new(&base,&g,&t,&config).unwrap();
+    let mut rng=fastrand::Rng::with_seed(5);
+    let mut st=p.initial(&mut rng).unwrap();assert!(p.valid(&st));
+    let (b,s)=parse(&text(&st)).unwrap();assert_eq!(b.slots,base.slots);assert_eq!(s,st);
+    let mut w=Work::new(g.grams.len());
+    let mut tested=0;
+    for _ in 0..2000{
+      if let Some(next)=p.propose(&st,&mut rng){
+        assert!(p.valid(&next));
+        let d=p.delta(&st,&next,&mut w);
+        assert!((d-(p.total(&next)-p.total(&st))).abs()<1e-7);
+        assert_eq!(next.grid[..N].iter().filter(|&&id|is_symbol(id)).count(),5);
+        assert_eq!(next.grid[N..2*N].iter().filter(|&&id|is_symbol(id)).count(),21);
+        assert_eq!(next.grid[2*N..].iter().filter(|&&id|is_symbol(id)).count(),6);
+        st=next;tested+=1;
+      }
+    }
+    assert!(tested>100);
+  }
+}

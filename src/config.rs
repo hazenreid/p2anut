@@ -200,10 +200,6 @@ pub struct Config {
   pub bigram_coverage: f64,
   #[serde(default = "default_trigram_coverage")]
   pub trigram_coverage: f64,
-  // 코퍼스 빈도 최하위 n글자를 가운데 두 열(검지 안쪽)에 강제 배치. 다른 글자는 절대 센터에 안 옴.
-  // 0(기본) = 제약 없음. 3~6 (센터는 6칸, 키 27개(a-z와 스페이스) 중 나머지가 바깥 24칸에 다 들어가야 하므로 3 이상)
-  #[serde(default)]
-  pub center_rare: usize,
   // 예전 설정의 space_key는 없어짐: 스페이스는 항상 배열의 한 칸(27번째 키). 설정에 남아 있어도 무시됨
   pub weights: Weights,
   // 예전 설정의 score_normalization, [rates]는 더 이상 쓰지 않으며 남아 있어도 무시됨
@@ -370,9 +366,6 @@ impl Config {
     for (name, v) in [("bigram_coverage", self.bigram_coverage), ("trigram_coverage", self.trigram_coverage)] {
       if !(v > 0.0 && v <= 1.0) { anyhow::bail!("{name} must be in (0.0, 1.0]"); }
     }
-    if self.center_rare != 0 && !(3..=6).contains(&self.center_rare) {
-      anyhow::bail!("center_rare must be 0 (off) or 3..=6 (27 keys, 24 outer slots)");
-    }
     let w = &self.weights;
     if w.gap < 0.0 || w.row < 0.0 || w.center < 0.0 || w.outroll < 0.0 || w.roll_row() < 0.0 || w.half_scissors < 0.0 || w.full_scissors_good < 0.0 || w.skip_scissors < 0.0 || w.sfs < 0.0 || w.sfs_same_key() < 0.0 || w.bad_redirect < 0.0 {
       anyhow::bail!("weights.gap, row, roll_row, center, outroll, half_scissors, full_scissors_good, skip_scissors, sfs, sfs_same_key, bad_redirect must be non-negative");
@@ -530,15 +523,9 @@ mod tests {
   }
 
   #[test]
-  fn center_rare_leaves_room_for_the_outer_keys() {
+  fn obsolete_center_setting_is_ignored() {
     let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
-    // 키 27개(a-z와 스페이스)가 바깥 24칸에 다 들어가도록 3부터
-    assert!(config(&format!("{url}center_rare = 2")).validate().is_err());
     assert!(config(&format!("{url}center_rare = 3")).validate().is_ok());
-    assert!(config(&format!("{url}center_rare = 7")).validate().is_err());
-    assert!(config(&format!("{url}center_rare = 0")).validate().is_ok());
-    // 예전 설정의 space_key는 남아 있어도 무시
-    assert!(config(&format!("{url}space_key = \"thumb\"")).validate().is_ok());
   }
 
   #[test]
@@ -576,7 +563,7 @@ loose_pairs = ["(\""]"#, "steps = 0", "base_slot_extra = -1.0", r#"pairs = ["(1"
     let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
     // config.toml은 코드를 25% 섞고, 결과 파일 이름에는 비율을 붙이지 않음
     let c = config(url);
-    assert_eq!((c.code_share, c.result_file.as_str()), (0.25, "result.bin"));
+    assert_eq!((c.code_share, c.result_file.as_str()), (0.25, "result-outer.bin"));
     for bad in ["code_share = -0.1", "code_share = 1.5"] { assert!(config(&format!("{url}{bad}")).validate().is_err(), "{bad}"); }
     assert!(config(&format!("{url}code_share = 1.0")).validate().is_ok());
   }
@@ -596,3 +583,4 @@ loose_pairs = ["(\""]"#, "steps = 0", "base_slot_extra = -1.0", r#"pairs = ["(1"
     c.validate().unwrap();
   }
 }
+
