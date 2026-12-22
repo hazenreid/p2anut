@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::time::Duration;
+use anyhow::Context;
 use serde::Deserialize;
 
 #[derive(Deserialize, Clone)]
@@ -175,7 +177,7 @@ pub struct Config {
   // 문서 표본 비율 (0 초과 1 이하). 제목 해시로 덤프 전체에서 고르게 뽑음. 1(기본) = 전부
   #[serde(default = "default_sample")]
   pub wikipedia_sample: f64,
-  // 덤프 주소. 문자열 하나 또는 목록(공식·미러). 목록이면 받기 전에 속도를 재서 빠른 곳부터 씀
+  // 덤프 주소. 문자열 하나 또는 목록(공식·미러). {date}는 최신 완성 enwiki 날짜판으로 치환.
   pub wikipedia_dump_url: UrlList,
   // true면 덤프를 result_path 아래에 먼저 받아 두고 파일에서 분석. 파일 이름은 URL의 마지막 부분
   // (날짜판 URL을 바꾸면 파일 이름도 바뀌어서 예전 덤프를 새 것으로 착각하지 않음)
@@ -321,6 +323,55 @@ fn url_file_name(url: &str) -> Option<&str> {
   path.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
+const WIKI_INDEX: &str = "https://dumps.wikimedia.org/enwiki/";
+const WIKI_DATE: &str = "{date}";
+const WIKI_FILE: &str = "enwiki-{date}-pages-articles-multistream.xml.bz2";
+
+// 공식 디렉터리에서 날짜판 링크만 모아 최신순으로 정렬.
+fn dump_dates(index: &str) -> Vec<&str> {
+  let mut dates: Vec<&str> = index.split("href=").skip(1).filter_map(|link| {
+    let quote = link.chars().next()?;
+    if quote != '"' && quote != '\'' { return None; }
+    let date = link[1..].split(quote).next()?.strip_suffix('/')?;
+    (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).then_some(date)
+  }).collect();
+  dates.sort_unstable_by(|a, b| b.cmp(a));
+  dates.dedup();
+  dates
+}
+
+// 해당 파일이 완성되어 공식 SHA-1 목록에 올라온 날짜만 선택.
+fn latest_dump_date(index: &str, mut checksum: impl FnMut(&str) -> anyhow::Result<Option<String>>) -> anyhow::Result<String> {
+  for date in dump_dates(index) {
+    let Some(sums) = checksum(date)? else { continue; };
+    let file = WIKI_FILE.replace(WIKI_DATE, date);
+    if sums.lines().any(|line| {
+      let mut fields = line.split_whitespace();
+      matches!((fields.next(), fields.next()), (Some(hash), Some(name))
+        if name == file && hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+      return Ok(date.to_string());
+    }
+  }
+  anyhow::bail!("no completed enwiki multistream dump found on the official Wikimedia server")
+}
+
+fn resolve_latest_date() -> anyhow::Result<String> {
+  println!("[Wikipedia Dump] Looking for the latest completed enwiki dump");
+  let client = reqwest::blocking::Client::builder()
+    .timeout(Duration::from_secs(30))
+    .user_agent("KeyboardLayoutOptimizer/1.0 (corpus builder)")
+    .build()?;
+  let index = client.get(WIKI_INDEX).send()?.error_for_status()?.text()
+    .context("reading Wikimedia dump index")?;
+  latest_dump_date(&index, |date| {
+    let url = format!("{WIKI_INDEX}{date}/enwiki-{date}-sha1sums.txt");
+    let response = client.get(&url).send().with_context(|| format!("getting {url}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+    Ok(Some(response.error_for_status()?.text()?))
+  })
+}
+
 impl Config {
   pub fn hand_hard_limit(&self) -> f32 { self.hand_hard_limit.unwrap_or(self.min_hand_usage) }
 
@@ -333,11 +384,34 @@ impl Config {
     all.into_iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect()
   }
 
+  pub fn uses_latest_dump(&self) -> bool {
+    self.dump_urls().iter().any(|u| u.contains(WIKI_DATE))
+  }
+
+  // 실제 분석/다운로드 직전에만 날짜를 확인. 이미 지정해 둔 로컬 파일은 네트워크 없이 사용.
+  pub fn resolve_dump(&self, result_path: Option<&Path>) -> anyhow::Result<Self> {
+    self.resolve_dump_with(result_path, resolve_latest_date)
+  }
+
+  fn resolve_dump_with(&self, result_path: Option<&Path>, latest: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<Self> {
+    let mut resolved = self.clone();
+    if !self.uses_latest_dump() { return Ok(resolved); }
+    if let (Some(root), Some(file)) = (result_path, &self.wikipedia_dump_file) {
+      if root.join(file).is_file() { return Ok(resolved); }
+      anyhow::bail!("wikipedia_dump_file does not exist: {}; unset it to download the latest dump to a dated file", root.join(file).display());
+    }
+    let date = latest()?;
+    println!("[Wikipedia Dump] Latest completed snapshot: {date}");
+    resolved.wikipedia_dump_url = UrlList::Many(self.dump_urls().into_iter().map(|url| url.replace(WIKI_DATE, &date)).collect());
+    resolved.validate()?;
+    Ok(resolved)
+  }
+
   // 덤프를 받아 둘 로컬 경로. None이면 스트리밍
   pub fn dump_path(&self, result_path: &Path) -> Option<std::path::PathBuf> {
     match &self.wikipedia_dump_file {
       Some(file) => Some(result_path.join(file)),
-      None if self.wikipedia_download => self.dump_urls().first().and_then(|u| url_file_name(u)).map(|f| result_path.join(f)),
+      None if self.wikipedia_download && !self.uses_latest_dump() => self.dump_urls().first().and_then(|u| url_file_name(u)).map(|f| result_path.join(f)),
       None => None,
     }
   }
@@ -348,6 +422,9 @@ impl Config {
     let urls = self.dump_urls();
     if urls.is_empty() && self.wikipedia_dump_file.is_none() {
       anyhow::bail!("wikipedia_dump_url must not be empty (unless wikipedia_dump_file is set)");
+    }
+    if self.uses_latest_dump() && urls.iter().any(|url| url_file_name(url) != Some(WIKI_FILE)) {
+      anyhow::bail!("automatic latest wikipedia_dump_url entries must all end with {WIKI_FILE}");
     }
     // 여러 주소는 같은 파일이어야 함 (중간에 주소를 바꿔 이어받으므로)
     if let Some(first) = urls.first() {
@@ -421,6 +498,45 @@ mod tests {
     table.retain(|k, _| !k.starts_with("wikipedia_") && !k.ends_with("_coverage"));
     table.extend(toml::from_str::<toml::Table>(extra).unwrap());
     toml::Value::Table(table).try_into().unwrap()
+  }
+
+  #[test]
+  fn latest_dump_skips_incomplete_newest_and_checks_exact_file() {
+    let html = r#"<a href="20260101/">old</a><a href="20260301/">new</a><a href='20260201/'>middle</a><a href="latest/">latest</a>"#;
+    let mut checked = Vec::new();
+    let chosen = latest_dump_date(html, |date| {
+      checked.push(date.to_owned());
+      Ok(Some(format!("{}  enwiki-{date}-{}.xml.bz2", "a".repeat(40),
+        if date == "20260301" { "pages-meta-history" } else { "pages-articles-multistream" })))
+    }).unwrap();
+    assert_eq!(chosen, "20260201");
+    assert_eq!(checked, ["20260301", "20260201"]);
+    assert!(latest_dump_date(html, |_| Ok(None)).is_err());
+    assert!(latest_dump_date(html, |_| anyhow::bail!("network unavailable")).is_err());
+  }
+
+  #[test]
+  fn resolves_every_mirror_to_the_same_dated_file() {
+    let c = config(r#"
+wikipedia_dump_url = ["https://a.org/enwiki/{date}/enwiki-{date}-pages-articles-multistream.xml.bz2", "https://b.org/enwiki/{date}/enwiki-{date}-pages-articles-multistream.xml.bz2"]
+wikipedia_download = true
+"#);
+    c.validate().unwrap();
+    assert_eq!(c.dump_path(Path::new("/r")), None);
+    let resolved = c.resolve_dump_with(Some(Path::new("/r")), || Ok("20260401".into())).unwrap();
+    assert_eq!(resolved.dump_urls(), vec![
+      "https://a.org/enwiki/20260401/enwiki-20260401-pages-articles-multistream.xml.bz2",
+      "https://b.org/enwiki/20260401/enwiki-20260401-pages-articles-multistream.xml.bz2"
+    ]);
+    assert_eq!(resolved.dump_path(Path::new("/r")), Some(Path::new("/r/enwiki-20260401-pages-articles-multistream.xml.bz2").to_path_buf()));
+    assert!(!resolved.uses_latest_dump());
+    let pinned = resolved.resolve_dump_with(None, || panic!("pinned URLs must not fetch the index")).unwrap();
+    assert_eq!(pinned.dump_urls(), resolved.dump_urls());
+    let mut local = c.clone();
+    local.wikipedia_dump_file = Some("Cargo.toml".into());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let local = local.resolve_dump_with(Some(root), || panic!("local file must not fetch the index")).unwrap();
+    assert_eq!(local.dump_path(root), Some(root.join("Cargo.toml")));
   }
 
   #[test]

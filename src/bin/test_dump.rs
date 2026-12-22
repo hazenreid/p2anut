@@ -30,6 +30,10 @@ const SUSPICIOUS: [&str; 40] = [
 ];
 
 fn open_source(cfg: &config::Config, result_path: Option<&str>) -> anyhow::Result<Box<dyn Read>> {
+  // 이 진단 도구는 지정한 로컬 파일이 없어도 다운로드 대신 스트리밍으로 확인.
+  let local_root = result_path.map(Path::new).filter(|root| cfg.wikipedia_dump_file.as_ref().is_some_and(|file| root.join(file).is_file()));
+  let resolved = cfg.resolve_dump(local_root)?;
+  let cfg = &resolved;
   if let Some(path) = result_path.and_then(|dir| cfg.dump_path(Path::new(dir))) {
     if path.exists() {
       println!("Reading {}", path.display());

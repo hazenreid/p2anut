@@ -298,9 +298,18 @@ pub fn analyze_file_parallel(path: &Path, sample: f64, checkpoint: &Path) -> any
 pub fn analyze_dump(result_path: &Path, config: &Config, corpus_path: &Path) -> anyhow::Result<CorpusStats> {
   // 저장할 폴더를 먼저 만듦: 몇 시간짜리 분석이 끝난 뒤 저장 단계에서 실패하지 않도록
   if let Some(dir) = corpus_path.parent() { std::fs::create_dir_all(dir)?; }
+  let automatic = config.uses_latest_dump() && config.wikipedia_dump_file.is_none();
+  let resolved = config.resolve_dump(Some(result_path))?;
+  let config = &resolved;
   let urls = config.dump_urls();
   let sample = config.wikipedia_sample;
-  let checkpoint = std::path::PathBuf::from(format!("{}.partial", corpus_path.display()));
+  // 날짜판마다 분석 중간 저장을 분리 (우연히 파일 크기가 같은 다른 날짜판도 섞이지 않도록).
+  let checkpoint = std::path::PathBuf::from(if automatic {
+    match config.dump_path(result_path).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
+      Some(name) => format!("{}.{name}.partial", corpus_path.display()),
+      None => format!("{}.partial", corpus_path.display()),
+    }
+  } else { format!("{}.partial", corpus_path.display()) });
   // 중간 저장은 병렬 분석을 끝까지 마쳤을 때만 지움 (앞쪽 N개만 보는 빠른 확인이 전체 분석의 진행을 지우지 않도록)
   let mut parallel = false;
   let (fast, counts) = if let Some(dump_path) = config.dump_path(result_path) {
