@@ -13,8 +13,8 @@ const RAISE: usize = 1;
 const LOWER: usize = 2;
 const ADJUST: usize = 3;
 const LAYER_NAMES: [&str; 4] = ["BASE", "RAISE", "LOWER", "ADJUST"];
-// Digits are indexed by their value: 0 is directly to the right of 9.
-const FIXED_DIGITS: [u8; 10] = [89, 66, 67, 68, 76, 77, 78, 86, 87, 88];
+// Digits are indexed by their value: 0 is directly to the right of 3 on the bottom row.
+const FIXED_DIGITS: [u8; 10] = [89, 86, 87, 88, 76, 77, 78, 66, 67, 68];
 // Left top four and left bottom three. Position 113 is the MEDIA toggle.
 const ADJUST_SLOTS: [u8; 7] = [90, 91, 92, 93, 110, 111, 112];
 const ADJUST_SYMBOLS: usize = 5;
@@ -568,7 +568,7 @@ mod tests{
     let slots=lower_slots();
     assert_eq!(shapes.placements.len(),2);
     for p in &shapes.placements {
-      assert_eq!(p[..10], [89,66,67,68,76,77,78,86,87,88]);
+      assert_eq!(p[..10], [89,86,87,88,76,77,78,66,67,68]);
       assert!(p.iter().all(|&loc|slots.contains(&loc)));
       let mut v=p.to_vec();v.sort_unstable();v.dedup();
       assert_eq!(v.len(),LOWER_GROUP_LEN);
