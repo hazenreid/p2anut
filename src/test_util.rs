@@ -23,7 +23,7 @@ pub fn weights() -> Weights {
 }
 
 pub fn sa() -> SaParams {
-  SaParams { max_no_improve: 300, accept_start: 0.3, cooling: 0.98, starts_per_batch: 8, stop_after_hits: 2, max_starts: 64 }
+  SaParams { max_no_improve: 300, accept_start: 0.3, cooling: 0.98, starts_per_batch: 8, stale_batches: 2, max_starts: 64 }
 }
 
 pub fn precomp_norm(stats: &CorpusStats) -> (Precomp, ScoreNorm) {

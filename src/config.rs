@@ -134,17 +134,17 @@ pub struct SaParams {
   // 엘리트마다 무작위 배열에서 시작하는 담금질을 이만큼씩 묶어 동시에 돌림 (최소 시작 횟수이기도 함)
   #[serde(default = "default_starts_per_batch")]
   pub starts_per_batch: usize,
-  // 같은 최고점이 이만큼 나오면 그 엘리트 탐색을 끝냄
-  #[serde(default = "default_stop_after_hits")]
-  pub stop_after_hits: usize,
-  // 시작 횟수 상한 (최고점이 그만큼 안 나와도 여기서 끝냄)
+  // 첫 유효 배치 이후 최고 기록이 바뀌지 않은 연속 배치 수
+  #[serde(default = "default_stale_batches")]
+  pub stale_batches: usize,
+  // 시작 횟수 상한
   #[serde(default = "default_max_starts")]
   pub max_starts: usize,
 }
 
 fn default_cooling() -> f64 { 0.998 }
 fn default_starts_per_batch() -> usize { 40 }
-fn default_stop_after_hits() -> usize { 3 }
+fn default_stale_batches() -> usize { 3 }
 fn default_max_starts() -> usize { 2000 }
 fn default_bigram_coverage() -> f64 { 0.99 }
 fn default_trigram_coverage() -> f64 { 0.97 }
@@ -277,9 +277,9 @@ pub struct SymbolsConfig {
   pub pairs: Vec<String>,
   // 순서 없는 짝: 위 자리에 더해 한 손 같은 열(떨어져 있어도 됨)도 되고, 어느 쪽이 먼저든
   pub loose_pairs: Vec<String>,
-  // 담금질 한 번의 이동 횟수 (여러 번 시작하는 규칙은 [sa]의 starts_per_batch, stop_after_hits, max_starts)
+  // 담금질 한 번의 이동 횟수 (여러 번 시작하는 규칙은 [sa]의 starts_per_batch, stale_batches, max_starts)
   pub steps: usize,
-  // 통합 레이어 전용 상한. BASE 탐색 횟수에는 영향을 주지 않음.
+  // 레이어와 구형 symbols 명령의 상한. BASE 탐색 횟수에는 영향을 주지 않음.
   pub layer_max_starts: usize,
   // 예전 자리 (이제 [code]의 corpus_file, crates). 남아 있으면 옮기라고 알려 줌
   #[serde(rename = "code_corpus_file")]
@@ -296,7 +296,7 @@ impl Default for SymbolsConfig {
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
       loose_pairs: ["'\"", ":;", "/\\"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
-      layer_max_starts: 80,
+      layer_max_starts: 400,
       old_corpus_file: None,
       old_crates: None,
     }
@@ -500,7 +500,7 @@ impl Config {
     if sa.max_no_improve == 0 { anyhow::bail!("sa.max_no_improve must be > 0"); }
     if !(0.0..1.0).contains(&sa.accept_start) { anyhow::bail!("sa.accept_start must be in [0.0, 1.0)"); }
     if !(sa.cooling > 0.0 && sa.cooling <= 1.0) { anyhow::bail!("sa.cooling must be in (0.0, 1.0]"); }
-    if sa.starts_per_batch == 0 || sa.stop_after_hits == 0 { anyhow::bail!("sa.starts_per_batch and sa.stop_after_hits must be > 0"); }
+    if sa.starts_per_batch == 0 || sa.stale_batches == 0 { anyhow::bail!("sa.starts_per_batch and sa.stale_batches must be > 0"); }
     if sa.max_starts < sa.starts_per_batch { anyhow::bail!("sa.max_starts must be >= sa.starts_per_batch"); }
     if !(0.0..=1.0).contains(&self.code_share) { anyhow::bail!("code_share must be in 0.0..=1.0"); }
     self.code.validate()?;
@@ -667,6 +667,15 @@ wikipedia_download = true
   }
 
   #[test]
+  fn stale_batches_default_and_validation() {
+    let mut c = config("wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n[sa]\nmax_no_improve = 1500\nstop_after_hits = 1");
+    assert_eq!(c.sa.stale_batches, 3);
+    c.validate().unwrap();
+    c.sa.stale_batches = 0;
+    assert!(c.validate().is_err());
+  }
+
+  #[test]
   fn obsolete_center_setting_is_ignored() {
     let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
     assert!(config(&format!("{url}center_rare = 3")).validate().is_ok());
@@ -685,7 +694,7 @@ wikipedia_download = true
     assert_eq!((c.symbols.pairs.len(), c.symbols.loose_pairs[0].as_str(), c.code.crates.len(), c.code.crates[0].as_str()), (4, "'\"", 40, "tauri"));
     let c = config(&format!("{url}[code]\ncrates = [\"syn\"]\n[symbols]\nsteps = 5\n"));
     c.validate().unwrap();
-    assert_eq!(c.symbols.layer_max_starts, 80);
+    assert_eq!(c.symbols.layer_max_starts, 400);
     assert_eq!((c.code.crates.len(), c.code.corpus_file.as_str(), c.symbols.base_slot_extra, c.symbols.steps), (1, "code.bin", 3.0, 5));
     // config.toml의 값은 기본값과 같음
     let file = config(url);

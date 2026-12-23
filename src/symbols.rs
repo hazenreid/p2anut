@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use anyhow::Context;
 use rayon::prelude::*;
-use crate::config::{Config, SaParams, SymbolsConfig};
+use crate::config::{Config, SymbolsConfig};
 use crate::corpus::CorpusStats;
 use crate::keycorpus::{self, FIRST_SYM, FIRST_DIGIT, NSYM, SPACE};
 // Legacy single-layer scoring deliberately excludes digits.
@@ -610,18 +610,20 @@ impl<'a> Problem<'a> {
     self.polish(best.map_or(st, |(_, s)| s), &mut w)
   }
 
-  // 무작위 시작 담금질을 starts_per_batch개씩 돌리고 같은 최고점이 stop_after_hits번 나오면 멈춤 (배열 최적화와 같은 규칙).
   // seed가 있으면(이전 결과) 첫 시작으로 써서 결과가 그보다 나빠지지 않게 함
   // 짝 맞춤 규칙을 어긴 채 끝난 시작은 최고점으로 치지 않음 (모든 시작이 그러면 그중 가장 좋은 것을 돌려줌)
-  pub fn search(&self, sa: &SaParams, steps: usize, seed: Option<State>) -> (f64, State, usize, usize) {
+  pub fn search(&self, config: &Config, steps: usize, seed: Option<State>) -> (f64, State, usize, usize) {
     let mut best: Option<(f64, State)> = None;
     let mut fallback: Option<(f64, State)> = None;
-    let (mut hits, mut starts) = (0usize, 0usize);
+    let sa = &config.sa;
+    let limit = sa.max_starts.min(config.symbols.layer_max_starts);
+    let mut progress = crate::optimizer::BatchProgress::default();
     let t0 = std::time::Instant::now();
     loop {
-      let n = sa.starts_per_batch.min(sa.max_starts - starts);
+      let n = progress.next(sa, limit);
+      if n == 0 { break; }
       let seeds: Vec<u64> = (0..n).map(|_| fastrand::u64(..)).collect();
-      let first = starts == 0;
+      let first = progress.starts == 0;
       let found: Vec<(f64, State)> = seeds.par_iter().enumerate().map(|(k, &s)| {
         let mut rng = fastrand::Rng::with_seed(s);
         match &seed {
@@ -630,26 +632,22 @@ impl<'a> Problem<'a> {
         }
       }).collect();
       for (c, st) in found {
-        starts += 1;
         if self.violations(&st) > 0 {
           if fallback.as_ref().is_none_or(|(b, _)| c < *b) { fallback = Some((c, st)); }
           continue;
         }
-        match &best {
-          Some((b, _)) if c > b + 1e-9 => {}
-          Some((b, _)) if c >= b - 1e-9 => hits += 1,
-          _ => { best = Some((c, st)); hits = 1; }
-        }
+        if best.as_ref().is_none_or(|(b, _)| c < *b) { best = Some((c, st)); }
       }
-      let b = best.as_ref().map_or(f64::NAN, |x| x.0);
-      print!("\r\x1b[2K[Symbols] {starts} starts  best {b:.2} x{hits}\t{:.1}s", t0.elapsed().as_secs_f32());
+      let cost = best.as_ref().map(|x| x.0);
+      progress.finish(n, cost);
+      print!("\r\x1b[2K[Symbols] {}/{limit} starts  best {:.9}  stale {}/{}\t{:.1}s",
+        progress.starts, cost.unwrap_or(f64::NAN), progress.stale, sa.stale_batches, t0.elapsed().as_secs_f32());
       { use std::io::Write; let _ = std::io::stdout().flush(); }
-      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) || starts >= sa.max_starts
-        || (starts >= sa.starts_per_batch && hits >= sa.stop_after_hits) { break; }
+      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) { break; }
     }
     println!();
     let (c, st) = best.or(fallback).expect("at least one start");
-    (c, st, hits, starts)
+    (c, st, progress.stale, progress.starts)
   }
 
   // 레이어 키 탭 수 (글자 100개당): 심볼 레이어 기호 누름에서 앞 키도 심볼 레이어 기호인 누름(누른 채로 이어 침)을 뺌
@@ -827,8 +825,8 @@ pub fn optimize(result_path: &Path, config: &Config, base: &Layout, label: &str)
     .and_then(|(_, placed)| problem.state_of(&placed).ok())
     .filter(|st| problem.broken_pairs(st).is_empty());
   if seed.is_some() { println!("[Symbols] also starting from {}", out.display()); }
-  let (_, st, hits, starts) = problem.search(&config.sa, config.symbols.steps, seed);
-  println!("[Symbols] best found {hits} times in {starts} starts");
+  let (_, st, stale, starts) = problem.search(config, config.symbols.steps, seed);
+  println!("[Symbols] {starts} starts, stale {stale}/{}", config.sa.stale_batches);
   let broken = problem.broken_pairs(&st);
   if !broken.is_empty() { println!("note: no start ended inside the pair rules; this layer breaks: {}", broken.join(" ")); }
   let text = problem.to_text(base, &st);
@@ -1122,7 +1120,7 @@ mod tests {
     fastrand::seed(11);
     let mut c = config();
     c.sa.starts_per_batch = 4;
-    c.sa.stop_after_hits = 1;
+    c.sa.stale_batches = 1;
     c.sa.max_starts = 4;
     let (t, g) = (Tables::new(&c), ngrams());
     // 모든 기호가 코퍼스에 있음 (빈도 0인 기호는 어디에 둬도 비용이 같아서 빈칸 표시와 자리를 바꿔도 같은 점수)
@@ -1131,7 +1129,7 @@ mod tests {
     let p = Problem::new(&t, &g, &base, &c.symbols).unwrap();
     // 짝 맞춤 규칙이 짝 열 개 모두에 걸려서 짧은 탐색도 이동이 꽤 필요함 (2만 번이면 시작 넷이 모두 규칙을 못 지키는 일이
     // 시드 20개 중 9개, 20만 번이면 시드 100개 중 0개)
-    let (cost, st, _, starts) = p.search(&c.sa, 200_000, None);
+    let (cost, st, _, starts) = p.search(&c, 200_000, None);
     assert_eq!(starts, 4);
     assert!((cost - p.total(&st)).abs() < 1e-9);
     // 짝은 모두 규칙대로 (짝마다 놓을 수 있는 자리에, 모양이 같은 짝끼리 맞춰서)

@@ -481,31 +481,30 @@ impl<'a> Problem<'a> {
   }
   fn search(&self,config:&Config,seed:Option<State>)->Result<State> {
     let sa=&config.sa;
-    let mut starts=0;
-    let mut hits=0;
+    let mut progress=crate::optimizer::BatchProgress::default();
     let mut best=seed.filter(|s|self.valid(s)&&self.violations(s)==0).map(|s|(self.total(&s),s));
     let start=std::time::Instant::now();
     let limit=sa.max_starts.min(config.symbols.layer_max_starts);
-    while starts<limit {
-      let seeds:Vec<_>=(0..sa.starts_per_batch.min(limit-starts)).map(|_|fastrand::u64(..)).collect();
-      let initial=if starts==0{seed}else{None};
+    loop {
+      let n=progress.next(sa,limit);
+      if n==0 { break; }
+      let seeds:Vec<_>=(0..n).map(|_|fastrand::u64(..)).collect();
+      let initial=if progress.starts==0{seed}else{None};
       let results:Vec<Result<Option<(f64,State)>>>=seeds.par_iter().enumerate().map(|(i,&s)|{
         let mut rng=fastrand::Rng::with_seed(s);
         let st=if i==0 && initial.is_some(){initial.unwrap()}else{self.initial(&mut rng)?};
         Ok(self.anneal(st,&mut rng,config.symbols.steps))
       }).collect();
       for r in results {
-        starts+=1;
         if let Some((c,s))=r? {
-          match best {
-            Some((b,_)) if c>b+1e-8=>{},
-            Some((b,_)) if (c-b).abs()<=1e-8=>hits+=1,
-            _=>{best=Some((c,s));hits=1;}
-          }
+          if best.is_none_or(|(b,_)| c<b) { best=Some((c,s)); }
         }
       }
-      println!("[Layers] {starts}/{limit} starts, best {:.3} x{hits} ({:.1}s)",best.map_or(f64::NAN,|b|b.0),start.elapsed().as_secs_f32());
-      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed)||hits>=sa.stop_after_hits{break;}
+      let cost=best.map(|b|b.0);
+      progress.finish(n,cost);
+      println!("[Layers] {}/{limit} starts, best {:.9}, stale {}/{} ({:.1}s)",
+        progress.starts,cost.unwrap_or(f64::NAN),progress.stale,sa.stale_batches,start.elapsed().as_secs_f32());
+      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed){break;}
     }
     best.map(|(_,s)|s).context("no valid layer layout found; increase search steps or check pair constraints")
   }
@@ -776,7 +775,7 @@ mod tests{
     config.symbols.layer_max_starts=3;
     config.sa.starts_per_batch=2;
     config.sa.max_starts=8;
-    config.sa.stop_after_hits=4;
+    config.sa.stale_batches=4;
     let dir=std::env::temp_dir().join(format!("p2anut-top-base-{}",std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let english=crate::test_util::stats();
@@ -797,7 +796,7 @@ mod tests{
     let mut config=cfg();
     config.sa.starts_per_batch=2;
     config.sa.max_starts=8;
-    config.sa.stop_after_hits=1;
+    config.sa.stale_batches=1;
     config.symbols.steps=25_000;
     let english=crate::test_util::stats();
     let mut code=keycorpus::KeyCorpus::new();

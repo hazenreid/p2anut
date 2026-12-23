@@ -63,28 +63,29 @@ impl SaWorkspace {
   }
 }
 
-// 한 엘리트 탐색의 결과 집계: 지금까지의 최고 배열, 그 점수가 나온 횟수, 시작 횟수
+// Batch boundaries use cumulative best scores, never rounded display values.
+// BASE maximizes an integer score. Both layer searches minimize a cost.
 #[derive(Default)]
-pub struct Tally {
-  pub best: Option<Layout>,
-  pub hits: usize,
+pub(crate) struct BatchProgress<T> {
   pub starts: usize,
+  pub stale: usize,
+  previous: Option<T>,
 }
 
-impl Tally {
-  // ok = 쓸 수 있는 결과인지 (실격·홈행 제약 위반이면 시작 횟수만 셈)
-  fn add(&mut self, l: Layout, ok: bool) {
-    self.starts += 1;
-    if !ok { return; }
-    match self.best {
-      Some(b) if l.total < b.total => {}
-      Some(b) if l.total == b.total => self.hits += 1,
-      _ => { self.best = Some(l); self.hits = 1; }
+impl<T: PartialEq> BatchProgress<T> {
+  pub fn finish(&mut self, n: usize, best: Option<T>) {
+    self.starts += n;
+    if best.is_some() && best == self.previous {
+      self.stale += 1;
+    } else {
+      self.stale = 0;
     }
+    self.previous = best;
   }
 
-  fn done(&self, p: &crate::config::SaParams) -> bool {
-    self.starts >= p.max_starts || (self.starts >= p.starts_per_batch && self.hits >= p.stop_after_hits)
+  pub fn next(&self, sa: &crate::config::SaParams, limit: usize) -> usize {
+    if self.stale >= sa.stale_batches { return 0; }
+    sa.starts_per_batch.min(limit.saturating_sub(self.starts))
   }
 }
 
@@ -133,7 +134,7 @@ impl<'a> Optimizer<'a> {
     let start = std::time::Instant::now();
 
     for i in 0..elites_len {
-      let (elite, tally) = self.find_one(i + 1, elites_len, &excluded_homes, seeds.get(i).copied(), start);
+      let (elite, progress) = self.find_one(i + 1, elites_len, &excluded_homes, seeds.get(i).copied(), start);
       // 점수는 좌우 대칭이라, 스페이스가 오른손 쪽에 오게 뒤집어 둠
       let elite = elite.space_right();
       excluded_homes.push(home_row_keys(&elite));
@@ -142,7 +143,7 @@ impl<'a> Optimizer<'a> {
       // 이전 결과와 합쳐서 저장: 중간에 강제 종료돼도 이전 엘리트를 잃지 않도록
       let merged = sort_unique_layouts(seeds.iter().chain(&all_elites).copied().collect(), elites_len, &[], self.min_home_diff);
       save_results(&merged, result_file).ok();
-      println!("\n[Elite {}/{}] best found {} times in {} starts", i + 1, elites_len, tally.hits, tally.starts);
+      println!("\n[Elite {}/{}] {} starts, stale {}/{}", i + 1, elites_len, progress.starts, progress.stale, self.sa_params.stale_batches);
       elite.print();
       elite.print_goodness(self.norm, &self.corpus_arrays, self.precomp);
       println!();
@@ -151,15 +152,16 @@ impl<'a> Optimizer<'a> {
     all_elites
   }
 
-  // 무작위 배열에서 시작하는 담금질을 starts_per_batch개씩 동시에 돌리고, 같은 최고점이 stop_after_hits번 나오면 멈춤
-  // (최소 한 묶음, 최대 max_starts번). seed가 있으면 첫 시작점으로 씀 (이전 결과보다 나빠지지 않게)
-  fn find_one(&self, elite_idx: usize, total_elites: usize, excluded_homes: &[u32], seed: Option<Layout>, start: std::time::Instant) -> (Layout, Tally) {
+  // 각 엘리트는 첫 유효 배치에서 기준을 세운다. 이전 결과는 첫 시작점으로 쓴다.
+  fn find_one(&self, elite_idx: usize, total_elites: usize, excluded_homes: &[u32], seed: Option<Layout>, start: std::time::Instant) -> (Layout, BatchProgress<i64>) {
     let p = &self.sa_params;
     let seed = seed.filter(|s| (if self.outer_only { s.base_ok(self.center_mask) } else { s.center_ok(self.center_mask) }) && is_home_distinct(home_row_keys(s), excluded_homes, self.min_home_diff));
-    let mut tally = Tally::default();
+    let mut best: Option<Layout> = None;
+    let mut progress = BatchProgress::default();
     loop {
-      let n = p.starts_per_batch.min(p.max_starts - tally.starts);
-      let first = tally.starts;
+      let n = progress.next(p, p.max_starts);
+      if n == 0 { break; }
+      let first = progress.starts;
       let found: Vec<Layout> = task_seeds(n).into_par_iter().enumerate()
         .map(|(k, s)| {
           fastrand::seed(s);
@@ -169,16 +171,17 @@ impl<'a> Optimizer<'a> {
         .collect();
       for l in found {
         let ok = l.total > PENALTY_SCORE && is_home_distinct(home_row_keys(&l), excluded_homes, self.min_home_diff);
-        tally.add(l, ok);
+        if ok && best.is_none_or(|b| l.total > b.total) { best = Some(l); }
       }
-      let best = tally.best.map_or(f64::NAN, |b| cost_per_100(b.total));
-      print!("\r\x1b[2K[{elite_idx}/{total_elites}] {} starts  best {best:.2} x{}\t{:.1}s", tally.starts, tally.hits, start.elapsed().as_secs_f32());
+      progress.finish(n, best.map(|b| b.total));
+      let cost = best.map_or(f64::NAN, |b| cost_per_100(b.total));
+      print!("\r\x1b[2K[{elite_idx}/{total_elites}] {} starts  best {cost:.6}  stale {}/{}\t{:.1}s", progress.starts, progress.stale, p.stale_batches, start.elapsed().as_secs_f32());
       { use std::io::Write; let _ = std::io::stdout().flush(); }
-      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) || tally.done(p) { break; }
+      if crate::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) { break; }
     }
     // 하나도 못 찾았으면(모든 시작이 손 비율 실격 등) 조건을 지키는 무작위 배열이라도 돌려줌
-    let best = tally.best.unwrap_or_else(|| self.make_scored_excl(excluded_homes));
-    (best, tally)
+    let best = best.unwrap_or_else(|| self.make_scored_excl(excluded_homes));
+    (best, progress)
   }
 
   #[allow(clippy::too_many_lines)]
@@ -926,48 +929,50 @@ mod tests {
     }}
   }
 
-  fn scored(total: i64) -> Layout { let mut l = Layout::new(); l.total = total; l }
-
   #[test]
-  fn tally_counts_how_often_the_best_comes_back() {
-    let p = crate::config::SaParams { starts_per_batch: 4, stop_after_hits: 2, max_starts: 10, ..test_util::sa() };
-    let mut t = Tally::default();
-    t.add(scored(-10), true);
-    t.add(scored(-5), true);
-    t.add(scored(-5), false); // 실격이나 홈행 위반은 시작으로만 셈
-    t.add(scored(-7), true);
-    assert_eq!((t.best.unwrap().total, t.hits, t.starts), (-5, 1, 4));
-    assert!(!t.done(&p));
-    t.add(scored(-5), true);
-    assert_eq!(t.hits, 2);
-    assert!(t.done(&p));
-    // 더 좋은 점수가 나오면 횟수를 처음부터
-    t.add(scored(-1), true);
-    assert_eq!((t.best.unwrap().total, t.hits), (-1, 1));
-    // 최소 한 묶음은 채움, 상한에서는 멈춤
-    let mut u = Tally::default();
-    u.add(scored(-1), true); u.add(scored(-1), true);
-    assert!(!u.done(&p));
-    for _ in 0..8 { u.add(scored(-9), true); }
-    assert!(u.done(&p));
+  fn first_valid_batch_then_three_stale_batches() {
+    let sa = crate::config::SaParams { starts_per_batch: 40, stale_batches: 3, max_starts: 2000, ..test_util::sa() };
+    for limit in [400, 2000] {
+      let mut p = BatchProgress::default();
+      for stale in 0..=3 {
+        assert_eq!(p.next(&sa, limit), 40);
+        p.finish(40, Some(-42_i64));
+        assert_eq!(p.stale, stale);
+      }
+      assert_eq!(p.starts, 160);
+      assert_eq!(p.next(&sa, limit), 0);
+    }
   }
 
   #[test]
-  fn each_elite_stops_once_its_best_repeats() {
+  fn tiny_improvements_reset_streak_and_invalid_batches_need_a_baseline() {
+    let mut p = BatchProgress::default();
+    for _ in 0..4 { p.finish(40, None); }
+    assert_eq!(p.stale, 0);
+    for cost in [26.909, 26.909, 26.909] { p.finish(40, Some(cost)); }
+    assert_eq!(p.stale, 2);
+    p.finish(40, Some(26.909 - 1e-11));
+    assert_eq!(p.stale, 0);
+    let sa = crate::config::SaParams { starts_per_batch: 40, stale_batches: 3, ..test_util::sa() };
+    assert_eq!(p.next(&sa, 325), 5);
+    p.finish(5, Some(26.908));
+    assert_eq!(p.next(&sa, 325), 0);
+  }
+
+  #[test]
+  fn each_elite_stops_on_stagnation_or_cap() {
     let arrays = test_util::stats().to_arrays();
     let (precomp, norm) = test_util::precomp_norm_for(&arrays);
-    // 최고점이 한 번만 나와도 되면 첫 묶음(4번)을 채우고 멈춤 (최소 한 묶음)
-    let sa = crate::config::SaParams { starts_per_batch: 4, stop_after_hits: 1, max_starts: 400, ..test_util::sa() };
+    let sa = crate::config::SaParams { starts_per_batch: 2, stale_batches: 1, max_starts: 16, ..test_util::sa() };
     let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, sa, 0);
     let (best, t) = o.find_one(1, 1, &[], None, std::time::Instant::now());
-    assert_eq!(t.starts, 4);
-    assert!(t.hits >= 1);
-    assert_eq!(t.best.unwrap().total, best.total);
+    assert!(t.starts >= 4 && (t.stale == 1 || t.starts == 16));
+    assert_eq!(t.previous, Some(best.total));
     // 이전 결과를 첫 시작점으로 쓰면 그보다 나빠지지 않음
     let (again, _) = o.find_one(1, 1, &[], Some(best), std::time::Instant::now());
     assert!(again.total >= best.total);
-    // 최고점이 다시 안 나오면(목표가 너무 높음) 상한에서 멈춤
-    let sa = crate::config::SaParams { starts_per_batch: 4, stop_after_hits: 1000, max_starts: 12, ..test_util::sa() };
+    // 연속 미개선 조건보다 먼저 상한에 닿으면 멈춤
+    let sa = crate::config::SaParams { starts_per_batch: 4, stale_batches: 1000, max_starts: 12, ..test_util::sa() };
     let o = Optimizer::new(test_util::stats().to_arrays(), &precomp, &norm, 1, 1, sa, 0);
     let (_, t) = o.find_one(1, 1, &[], None, std::time::Instant::now());
     assert_eq!(t.starts, 12);
