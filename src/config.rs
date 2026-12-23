@@ -9,6 +9,8 @@ pub struct Weights {
   pub row: f32,
   pub center: f32,
   pub outroll: f32,
+  #[serde(default = "default_long_sfb")]
+  pub two_row_sfb: f32,
   // 예전의 redirect 배율은 [costs]의 redirect로 옮김 (설정 파일에 남아 있어도 무시됨)
   // 검지 없는 리다이렉트(나쁜 리다이렉트) 배율. [costs]의 redirect에 곱함. 1(기본) = 구분 없음
   #[serde(default = "default_one")]
@@ -37,6 +39,7 @@ pub struct Weights {
   pub sfs_same_key: Option<f32>,
 }
 
+fn default_long_sfb() -> f32 { 1.25 }
 fn default_one() -> f32 { 1.0 }
 
 impl Weights {
@@ -168,6 +171,11 @@ pub struct Config {
   // min_hand_usage보다 모자란 손에 매기는 감점: 글자 100개당 hand_penalty × (모자란 %p)²
   #[serde(default = "default_one")]
   pub hand_penalty: f32,
+  // 검지, 중지, 약지, 새끼 순서. 양손에 대칭 적용.
+  #[serde(default = "default_finger_limits")]
+  pub finger_limits: [f64; 4],
+  #[serde(default)]
+  pub finger_penalty: f64,
   // 엘리트끼리 홈행(양손 비중심 8칸) 글자가 최소 몇 개 달라야 하는지 (1 = 조합만 다르면 됨)
   #[serde(default = "default_min_home_diff")]
   pub min_home_diff: u32,
@@ -376,6 +384,8 @@ fn resolve_latest_date() -> anyhow::Result<String> {
   })
 }
 
+fn default_finger_limits() -> [f64; 4] { [0.22, 0.20, 0.17, 0.12] }
+
 impl Config {
   pub fn hand_hard_limit(&self) -> f32 { self.hand_hard_limit.unwrap_or(self.min_hand_usage) }
 
@@ -421,6 +431,13 @@ impl Config {
   }
 
   pub fn validate(&self) -> anyhow::Result<()> {
+    if !self.finger_penalty.is_finite() || self.finger_penalty < 0.0
+      || self.finger_limits.iter().any(|&x| !(0.0..=1.0).contains(&x)) {
+      anyhow::bail!("finger_penalty must be finite and non-negative, finger_limits must be in 0..=1");
+    }
+    if self.min_home_diff == 8 && self.elites > 3 {
+      anyhow::bail!("at most three disjoint eight-key home rows fit on a 24-key base");
+    }
     if self.elites == 0 { anyhow::bail!("elites must be > 0"); }
     if !(1..=8).contains(&self.min_home_diff) { anyhow::bail!("min_home_diff must be in 1..=8"); }
     let urls = self.dump_urls();
@@ -448,6 +465,9 @@ impl Config {
       if !(v > 0.0 && v <= 1.0) { anyhow::bail!("{name} must be in (0.0, 1.0]"); }
     }
     let w = &self.weights;
+    if !w.two_row_sfb.is_finite() || w.two_row_sfb < 0.0 {
+      anyhow::bail!("weights.two_row_sfb must be finite and non-negative");
+    }
     if w.gap < 0.0 || w.row < 0.0 || w.center < 0.0 || w.outroll < 0.0 || w.roll_row() < 0.0 || w.half_scissors < 0.0 || w.full_scissors_good < 0.0 || w.skip_scissors < 0.0 || w.sfs < 0.0 || w.sfs_same_key() < 0.0 || w.bad_redirect < 0.0 {
       anyhow::bail!("weights.gap, row, roll_row, center, outroll, half_scissors, full_scissors_good, skip_scissors, sfs, sfs_same_key, bad_redirect must be non-negative");
     }

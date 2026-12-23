@@ -163,6 +163,8 @@ impl Layout {
     for (p, &id) in self.slots.iter().enumerate() {
       if id < CHARS as u8 { rows[p / COLS] += corpus.freq[id as usize]; letters += corpus.freq[id as usize]; }
     }
+    let mut jump = 0u64;
+    let mut long_sfb = 0u64;
     let (mut bg, mut sfb, mut roll, mut sciss, mut lsb) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for &(a, b, n) in &corpus.nz_bigrams {
       let (p1, p2) = (self.pos[a as usize], self.pos[b as usize]);
@@ -171,25 +173,45 @@ impl Layout {
       let (p1, p2) = (p1 as usize, p2 as usize);
       let e = precomp.bigram(p1, p2);
       if e.sfb_base > 0.0 { sfb += n; }
+      if (p1 / COLS).abs_diff(p2 / COLS) == 2 && (p1 % COLS < 5) == (p2 % COLS < 5) {
+        if crate::precomp::finger(p1) == crate::precomp::finger(p2) { long_sfb += n; }
+        else if crate::precomp::finger(p1).abs_diff(crate::precomp::finger(p2)) > 1 { jump += n; }
+      }
       if e.rolling_base > 0.0 { roll += n; }
       if e.scissors_base > 0.0 { sciss += n; }
       // 가운데 열로 뻗기(LSB): 가운데 열 키 + 같은 손 다른 손가락 (scissors에 포함)
       let same_hand = (p1 % COLS < COLS / 2) == (p2 % COLS < COLS / 2);
       if same_hand && (is_center_slot(p1) || is_center_slot(p2)) && crate::precomp::finger(p1) != crate::precomp::finger(p2) { lsb += n; }
     }
+    let mut cancelled = 0.0;
     let (mut tg, mut sfs, mut redirect, mut roll3) = (0u64, 0u64, 0u64, 0u64);
-    for &(a, b, c, n) in &corpus.nz_trigrams {
+    for (idx,&(a, b, c, n)) in corpus.nz_trigrams.iter().enumerate() {
       let (p1, p2, p3) = (self.pos[a as usize], self.pos[b as usize], self.pos[c as usize]);
       tg += n;
       if p1 == EMPTY || p2 == EMPTY || p3 == EMPTY { continue; }
       let e = precomp.trigram(p1 as usize, p2 as usize, p3 as usize);
       if e.sfs_base > 0.0 && p1 != p3 { sfs += n; } // 같은 키 스킵그램(ere)은 배열로 피할 수 없어 빼고 셈
-      if e.roll_base < 0.0 { redirect += n; }
+      if e.roll_base < 0.0 {
+        redirect += n;
+        let [x,y,z] = [p1,p2,p3].map(usize::from);
+        for (u,v) in [(x,y),(y,z)] {
+          if precomp.bigram(u,v).rolling_base > 0.0 { cancelled += n as f64; }
+        }
+        if precomp.bigram(y,z).rolling_base > 0.0 {
+          for &(j,w) in &corpus.overlaps.after[idx] {
+            let p4 = self.pos[corpus.nz_trigrams[j].2 as usize];
+            if p4 != EMPTY && precomp.trigram(y,z,p4 as usize).roll_base < 0.0 { cancelled -= w; }
+          }
+        }
+      }
       if e.roll_base > 0.0 { roll3 += n; } // 세 글자 롤
     }
     println!("rows: top={:.1}%  home={:.1}%  bottom={:.1}%", pct(rows[0], letters), pct(rows[1], letters), pct(rows[2], letters));
     println!("bigrams: sfb={:.2}%  roll={:.1}%  scissors={:.2}% (lateral stretch {:.2}%)   trigrams: skipgram(other key)={:.2}%  one-hand-roll={:.1}%  redirect={:.2}%",
       pct(sfb, bg), pct(roll, bg), pct(sciss, bg), pct(lsb, bg), pct(sfs, tg), pct(roll3, tg), pct(redirect, tg));
+    let net_roll = (roll as f64 - cancelled).max(0.0) * 100.0 / bg.max(1) as f64;
+    println!("roll excluding redirects={net_roll:.2}%");
+    println!("two-row: same-finger={:.2}%  non-adjacent jump={:.2}%", pct(long_sfb,bg), pct(jump,bg));
     self.print_window_stats(precomp, windows);
   }
 
@@ -281,7 +303,7 @@ impl Layout {
       scissors += count as f64 * f64::from(e.scissors_base);
     }
 
-    for &(a, b, c, count) in &corpus.nz_trigrams {
+    for (idx, &(a, b, c, count)) in corpus.nz_trigrams.iter().enumerate() {
       let p1 = self.pos[a as usize];
       let p2 = self.pos[b as usize];
       let p3 = self.pos[c as usize];
@@ -289,6 +311,7 @@ impl Layout {
       let e = precomp.trigram(p1 as usize, p2 as usize, p3 as usize);
       sfb      += count as f64 * f64::from(e.sfs_base);
       rolling  += count as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 { rolling += corpus.overlap(idx, &self.pos, precomp, None); }
       scissors += count as f64 * f64::from(e.skip_scissors_base);
     }
 
@@ -322,25 +345,17 @@ impl Layout {
     let sp = crate::SPACE_ID;
     let ps = self.pos[sp as usize];
     if ps == EMPTY { return 0.0; }
-    let mut sc = Score { effort: precomp.effort(ps as usize, sp as usize), ..Score::default() };
-    for &(a, b, n) in &corpus.nz_bigrams {
-      if a != sp && b != sp { continue; }
-      let (p1, p2) = (self.pos[a as usize], self.pos[b as usize]);
-      if p1 == EMPTY || p2 == EMPTY { continue; }
-      let e = precomp.bigram(p1 as usize, p2 as usize);
-      sc.sfb += n as f64 * f64::from(e.sfb_base);
-      sc.rolling += n as f64 * f64::from(e.rolling_base);
-      sc.scissors += n as f64 * f64::from(e.scissors_base);
-    }
-    for &(a, b, c, n) in &corpus.nz_trigrams {
-      if a != sp && b != sp && c != sp { continue; }
-      let (p1, p2, p3) = (self.pos[a as usize], self.pos[b as usize], self.pos[c as usize]);
-      if p1 == EMPTY || p2 == EMPTY || p3 == EMPTY { continue; }
-      let e = precomp.trigram(p1 as usize, p2 as usize, p3 as usize);
-      sc.sfb += n as f64 * f64::from(e.sfs_base);
-      sc.rolling += n as f64 * f64::from(e.roll_base);
-      sc.scissors += n as f64 * f64::from(e.skip_scissors_base);
-    }
+    // Include all four-key overlap terms that disappear with the space key.
+    let mut without = *self;
+    without.slots[ps as usize] = EMPTY;
+    without.pos[sp as usize] = EMPTY;
+    without.calc_scores(corpus, precomp);
+    let sc = Score {
+      effort: self.score.effort - without.score.effort,
+      rolling: self.score.rolling - without.score.rolling,
+      sfb: self.score.sfb - without.score.sfb,
+      scissors: self.score.scissors - without.score.scissors,
+    };
     let c = norm.cost_breakdown(&sc);
     c.effort + c.sfb + c.scissors + c.rolling
   }
@@ -351,25 +366,26 @@ impl Layout {
       println!("DISQUALIFIED: one hand types less than hand_hard_limit (costs below are for reference only)");
     }
     let c = norm.cost_breakdown(&self.score);
+    let redirects: f64 = corpus.nz_trigrams.iter().map(|&(a,b,c,n)| {
+      let [x,y,z] = [a,b,c].map(|id| self.pos[id as usize]);
+      if [x,y,z].contains(&EMPTY) { return 0.0; }
+      n as f64 * f64::from(precomp.trigram(x as usize,y as usize,z as usize).redirect_cost)
+    }).sum::<f64>() * norm.abs.per_letter * 100.0;
     let hand = norm.hand_cost(self.left_usage, self.right_usage);
-    let total = c.effort + c.sfb + c.rolling + c.scissors + hand;
+    let finger = norm.finger_cost(&self.pos);
+    let total = c.effort + c.sfb + c.rolling + c.scissors + hand + finger;
+    let [li,lm,lr,lp,ri,rm,rr,rp] = norm.finger_shares(&self.pos).map(|x| x * 100.0);
+    println!("finger % (index/middle/ring/pinky) L {li:.1}/{lm:.1}/{lr:.1}/{lp:.1}  R {ri:.1}/{rm:.1}/{rr:.1}/{rp:.1}");
     let hand_part = if hand > 0.0 { format!("  hand-balance={hand:.1}") } else { String::new() };
     let space = self.space_cost(corpus, precomp, norm);
-    println!("total={total:.1}  effort={:.1}  sfb={:.1}  scissors={:.1}  rolling={:.1}{hand_part}  (space key {space:.1} of the total)", c.effort, c.sfb, c.scissors, c.rolling);
+    println!("total={total:.1}  effort={:.1}  sfb={:.1}  scissors={:.1}  roll-bonus={:.1}  redirect={redirects:.1}{hand_part}  finger-overload={finger:.2}  (space key {space:.1} of the total)", c.effort, c.sfb, c.scissors, c.rolling - redirects);
   }
 
   pub fn calc_total_score(&mut self, norm: &ScoreNorm) {
     if self.total <= PENALTY_SCORE {
       return; // Hand usage penalty already applied
     }
-    self.total = norm.total_score(
-      self.score.effort,
-      self.score.sfb,
-      self.score.rolling,
-      self.score.scissors,
-      self.left_usage,
-      self.right_usage,
-    );
+    self.total = norm.layout_total(self.score, self.left_usage, self.right_usage, &self.pos);
   }
 
   #[cfg(any(test, debug_assertions))]
@@ -410,13 +426,15 @@ pub fn load_results(path: &str) -> anyhow::Result<Vec<Layout>> {
 
 // 총점 기준: [costs]의 대표 사건 비용을 환산한 배율과 손 비율 감점
 pub fn init_score_norm(arrays: &CorpusArrays, precomp: &Precomp, costs: &crate::config::Costs, hand: crate::score::HandRule) -> ScoreNorm {
-  ScoreNorm { abs: abs_weights(arrays, precomp, costs), hand }
+  ScoreNorm { abs: abs_weights(arrays, precomp, costs), hand, freq: arrays.freq.as_ref().try_into().unwrap(), ..Default::default() }
 }
 
 // 설정대로 채점할 때의 표와 총점 기준
 pub fn scoring(arrays: &CorpusArrays, c: &crate::config::Config) -> (Precomp, ScoreNorm) {
   let precomp = Precomp::new(&arrays.freq, &c.weights, &c.costs, &c.effort, c.hand_hard_limit());
-  let norm = init_score_norm(arrays, &precomp, &c.costs, crate::score::HandRule::from_config(c));
+  let mut norm = init_score_norm(arrays, &precomp, &c.costs, crate::score::HandRule::from_config(c));
+  norm.finger_limits = c.finger_limits;
+  norm.finger_penalty = c.finger_penalty;
   (precomp, norm)
 }
 
@@ -495,6 +513,41 @@ mod tests {
     let mut l = Layout::new();
     for p in 0..CHARS { l.slots[p] = p as u8; l.pos[p] = p as u8; }
     l
+  }
+
+  #[test]
+  fn overlapping_redirects_cancel_each_pair_once() {
+    let base = Layout::parse("buof..mlgv\nrien..at_d\nwxys..hkcp").unwrap();
+    for input in ["rein", "rei\nein", "rein\nrei\nein", "reinrein"] {
+      let mut f = crate::corpus::FastCorpus::new();
+      crate::wiki::analyze_bytes(input.as_bytes(), &mut f);
+      let stats = f.into_stats();
+      let arrays = stats.to_arrays();
+      for bonus in [0.0, 3.0, 6.0] {
+        let costs = crate::config::Costs { inroll: bonus, ..Default::default() };
+        let pc = Precomp::new(&arrays.freq, &test_util::weights(), &costs, &Default::default(), 0.0);
+        let mut l = base;
+        l.calc_scores(&arrays, &pc);
+        // Independent reference: mark actual pair positions in the raw sequence.
+        let mut want = 0.0;
+        for line in input.lines() {
+          let pos: Vec<_> = line.bytes().map(|b| base.pos[(b-b'a') as usize] as usize).collect();
+          let mut cancelled = vec![false;pos.len()];
+          for (i,t) in pos.windows(3).enumerate() {
+            let event = pc.trigram(t[0],t[1],t[2]);
+            if event.redirect_cost > 0.0 {
+              cancelled[i] = true;
+              cancelled[i+1] = true;
+              want -= f64::from(event.redirect_cost);
+            } else { want += f64::from(event.roll_base); }
+          }
+          for (i,p) in pos.windows(2).enumerate() {
+            if !cancelled[i] { want += f64::from(pc.bigram(p[0],p[1]).rolling_base); }
+          }
+        }
+        assert!((l.score.rolling-want).abs()<1e-5, "{input}: {bonus}");
+      }
+    }
   }
 
   #[test]
@@ -647,11 +700,12 @@ mod tests {
 
   #[test]
   fn absolute_mode_ranks_by_lower_cost() {
+    fastrand::seed(154);
     let stats = test_util::stats();
     let arrays = stats.to_arrays();
     let (precomp, _) = test_util::precomp_norm_for(&arrays);
     let norm = init_score_norm(&arrays, &precomp, &crate::config::Costs::default(), crate::score::HandRule::default());
-    let mut ls: Vec<Layout> = (0..30).map(|_| {
+    let mut ls: Vec<Layout> = (0..120).map(|_| {
       let mut l = Layout::make_random(&arrays.keys, &[], 0);
       l.calc_scores(&arrays, &precomp); l.calc_total_score(&norm); l
     }).filter(|l| l.total > PENALTY_SCORE).collect();

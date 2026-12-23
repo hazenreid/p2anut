@@ -59,6 +59,7 @@ pub fn knobs() -> Vec<Knob> {
     // 설정에 없으면(예전 동작) 흔들 값이 없음
     Knob { name: "costs.lateral", show: |c| c.costs.lateral.map_or("(unset)".to_string(), |v| format!("{v:.2}")),
       apply: |c, f| c.costs.lateral = c.costs.lateral.map(|v| v * f) },
+    field!("weights.two_row_sfb", weights.two_row_sfb),
     field!("weights.outroll", weights.outroll),
     field!("weights.bad_redirect", weights.bad_redirect),
     // 같은 키 스킵그램 배율이 비어 있으면 sfs를 따라가므로, sfs만 흔들리게 지금 값으로 고정
@@ -75,6 +76,7 @@ pub fn knobs() -> Vec<Knob> {
     field!("weights.gap", weights.gap),
     field!("weights.center", weights.center),
     field!("hand_penalty", hand_penalty),
+    Knob { name: "finger_penalty", show: |c| format!("{:.2}", c.finger_penalty), apply: |c, x| c.finger_penalty *= f64::from(x) },
     Knob { name: "effort.pinky", show: |c| show_col(c, 0), apply: |c, f| scale_col(c, 0, f) },
     Knob { name: "effort.ring", show: |c| show_col(c, 1), apply: |c, f| scale_col(c, 1, f) },
     Knob { name: "effort.center_col", show: |c| show_col(c, 4), apply: |c, f| scale_col(c, 4, f) },
@@ -317,7 +319,9 @@ mod tests {
     let arrays = test_util::stats().to_arrays();
     let c = config();
     let precomp = Precomp::new(&arrays.freq, &c.weights, &c.costs, &c.effort, c.hand_hard_limit());
-    let norm = crate::layout::init_score_norm(&arrays, &precomp, &c.costs, HandRule::from_config(&c));
+    let mut norm = crate::layout::init_score_norm(&arrays, &precomp, &c.costs, HandRule::from_config(&c));
+    norm.finger_penalty = c.finger_penalty;
+    norm.finger_limits = c.finger_limits;
     let ls = random_layouts(&arrays, 20);
     let want = rescore(&arrays, &precomp, &norm, &ls);
     for knob in knobs() {

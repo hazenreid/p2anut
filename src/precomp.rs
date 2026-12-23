@@ -49,6 +49,7 @@ pub struct TrigramEntry {
   // 세 글자 롤의 추가 보너스(양수), 또는 리다이렉트(음수: 안의 두 쌍의 롤 보너스를 되돌리고 리다이렉트 비용을 뺀 값).
   // 바이그램 rolling_base와 같은 단위 (비용 단위, 검지 홈 키 한 번 = 1)
   pub roll_base: f32,
+  pub redirect_cost: f32,
   // 스킵 시저스: 1·3번 키가 같은 손 인접 손가락, 두 줄 차이 (scissors 항목에 더함)
   pub skip_scissors_base: f32,
 }
@@ -179,7 +180,8 @@ impl Precomp {
         let effort_sum = e1 + e2;
         let entry = &mut bigrams[p1 * N + p2];
         if f1 == f2 {
-          let row_mult = 1.0 + (weights.row * row_dist as f32);
+          let row_mult = (1.0 + weights.row * row_dist as f32)
+            * if row_dist == 2 { weights.two_row_sfb } else { 1.0 };
           entry.sfb_base = effort_sum * (if is_center { weights.center } else { 1.0 }) * row_mult;
         } else {
           let gap_dist = f1.abs_diff(f2);
@@ -192,7 +194,7 @@ impl Precomp {
           } else if is_bad_half_scissor(f1, r1, f2, r2) {
             // 나쁜 방향 하프 시저스: 풀 시저스처럼 롤이 아닌 시저스로 분류
             entry.scissors_base = weights.half_scissors * effort_sum * (1.0 + weights.row * row_dist as f32);
-          } else {
+          } else if row_dist < 2 {
             entry.rolling_base = roll_scale * raw_roll(p1, p2);
           }
         }
@@ -228,6 +230,7 @@ impl Precomp {
                 let bad = ![f1, f2, f3].iter().any(|&f| f == 1 || f == 5);
                 let cost = costs.redirect * (if bad { weights.bad_redirect } else { 1.0 }) * redirect_shape(p1, p2, p3) / ref_redirect;
                 let pair_bonus = bigrams[p1 * N + p2].rolling_base + bigrams[p2 * N + p3].rolling_base;
+                entry.redirect_cost = cost;
                 entry.roll_base = -pair_bonus - cost;
               }
             }
@@ -294,6 +297,7 @@ mod tests {
   fn sfs_weight_scales_skipgrams_only() {
     let mut w = crate::test_util::weights();
     w.sfs = 1.0;
+    w.two_row_sfb = 1.0;
     let full = Precomp::new(&[1; crate::layout::CHARS], &w, &Costs::default(), &EffortGrid::default(), 0.45);
     w.sfs = 0.5;
     let half = Precomp::new(&[1; crate::layout::CHARS], &w, &Costs::default(), &EffortGrid::default(), 0.45);
@@ -327,6 +331,24 @@ mod tests {
   // 세 글자 전체의 롤 값 (두 쌍의 바이그램 + 트라이그램). 비용 단위, 양수 = 이득
   fn whole3(pc: &Precomp, p1: usize, p2: usize, p3: usize) -> f32 {
     pc.bigram(p1, p2).rolling_base + pc.bigram(p2, p3).rolling_base + pc.trigram(p1, p2, p3).roll_base
+  }
+
+  #[test]
+  fn two_row_jumps_never_roll_and_only_long_sfbs_get_the_multiplier() {
+    let mut w = crate::test_util::weights();
+    let build = |w: &Weights| Precomp::new(&[1; crate::layout::CHARS], w, &Costs::default(), &EffortGrid::default(), 0.4);
+    w.two_row_sfb = 1.0;
+    let old = build(&w);
+    w.two_row_sfb = 1.25;
+    let new = build(&w);
+    for top in 0..COLS {
+      for bottom in 2*COLS..3*COLS {
+        assert_eq!(new.bigram(top, bottom).rolling_base, 0.0);
+        assert_eq!(new.bigram(bottom, top).rolling_base, 0.0);
+      }
+      assert!((new.bigram(top, top+20).sfb_base - old.bigram(top, top+20).sfb_base*1.25).abs() < 1e-5);
+      assert_eq!(new.bigram(top, top+10).sfb_base, old.bigram(top, top+10).sfb_base);
+    }
   }
 
   #[test]

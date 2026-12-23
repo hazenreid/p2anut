@@ -334,6 +334,7 @@ fn equal_weight(k: &KeyCorpus) -> KeyCorpus {
   scale(&mut out.unigrams, &k.unigrams);
   scale(&mut out.bigrams, &k.bigrams);
   scale(&mut out.trigrams, &k.trigrams);
+  out.contexts = k.contexts.scaled(CRATE_LETTERS / letters as f64);
   out
 }
 
@@ -347,6 +348,7 @@ fn equal_weight_letters(f: &FastCorpus) -> FastCorpus {
   scale(&mut out.letters[..], &f.letters[..]);
   scale(&mut out.bigrams[..], &f.bigrams[..]);
   scale(&mut out.trigrams, &f.trigrams);
+  out.contexts = f.contexts.scaled(CRATE_LETTERS / letters as f64);
   scale(&mut out.space_cases, &f.space_cases);
   out
 }

@@ -39,12 +39,38 @@ impl HandRule {
 pub struct ScoreNorm {
   pub abs: AbsWeights,
   pub hand: HandRule,
+  pub finger_penalty: f64,
+  pub finger_limits: [f64; 4],
+  pub freq: [u64; crate::layout::CHARS],
 }
 
 // 총점 → 글자 100개당 비용 (낮을수록 좋음)
 pub fn cost_per_100(total: i64) -> f64 { -(total as f64) / ABS_SCALE * 100.0 }
 
 impl ScoreNorm {
+  pub fn finger_shares(&self, pos: &[u8; crate::layout::CHARS]) -> [f64; 8] {
+    let mut counts = [0_u64; 8];
+    for (&p, &n) in pos.iter().zip(&self.freq) {
+      if p != crate::layout::EMPTY { counts[crate::precomp::finger(p as usize) as usize - 1] += n; }
+    }
+    let total = counts.iter().sum::<u64>().max(1) as f64;
+    counts.map(|n| n as f64 / total)
+  }
+
+  pub fn finger_cost(&self, pos: &[u8; crate::layout::CHARS]) -> f64 {
+    if self.finger_penalty == 0.0 { return 0.0; }
+    self.finger_shares(pos).iter().enumerate().map(|(i, &share)| {
+      let excess = (share - self.finger_limits[i % 4]).max(0.0) * 100.0;
+      self.finger_penalty * excess * excess
+    }).sum()
+  }
+
+  pub fn layout_total(&self, score: Score, left: u64, right: u64, pos: &[u8; crate::layout::CHARS]) -> i64 {
+    let base = self.total_score(score.effort, score.sfb, score.rolling, score.scissors, left, right);
+    base.saturating_sub((self.finger_cost(pos) * ABS_SCALE / 100.0).round() as i64)
+      .max(crate::layout::PENALTY_SCORE + 1)
+  }
+
   // 항목별 비용 (글자 100개당, 검지 홈 행 키 한 번 = 1, 낮을수록 좋음). rolling은 보너스라 음수
   pub fn cost_breakdown(&self, s: &Score) -> Score {
     let a = self.abs;
@@ -73,6 +99,20 @@ impl ScoreNorm {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn finger_thresholds_are_symmetric_and_do_not_count_missing_letters() {
+    let mut n = ScoreNorm { finger_limits: [0.22,0.20,0.17,0.12], finger_penalty: 0.05, ..Default::default() };
+    let l = crate::layout::Layout::parse("buof..mlgv\nrien..at_d\nwxys..hkcp").unwrap();
+    for &p in &l.pos { if p != crate::layout::EMPTY { n.freq[l.slots[p as usize] as usize] = 4; } }
+    n.freq[crate::SPACE_ID as usize] += 8;
+    n.freq[9] = 500;
+    let expected = 0.05 * (2000.0_f64 / 104.0 - 17.0).powi(2);
+    assert!((n.finger_cost(&l.pos) - expected).abs() < 1e-9);
+    assert_eq!(n.finger_cost(&l.pos), n.finger_cost(&l.mirrored().pos));
+    n.finger_penalty = 0.0;
+    assert_eq!(n.finger_cost(&l.pos), 0.0);
+  }
 
   #[test]
   fn total_is_negative_cost_per_letter() {

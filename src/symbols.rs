@@ -52,6 +52,7 @@ pub struct Tables {
   pub(crate) sfs: Vec<f64>,
   pub(crate) ssc: Vec<f64>,
   pub(crate) roll3: Vec<f64>,
+  pub(crate) redirect: Vec<f64>,
   pub(crate) xsfs: Vec<f64>,
   pub(crate) xssc: Vec<f64>,
   pub(crate) bg: Vec<f64>,
@@ -66,7 +67,7 @@ impl Tables {
     let grid = config.effort.grid();
     let mut t = Tables {
       eff: [0.0; N], sfb: vec![0.0; N * N], sc: vec![0.0; N * N], roll: vec![0.0; N * N],
-      sfs: vec![0.0; N * N * N], ssc: vec![0.0; N * N * N], roll3: vec![0.0; N * N * N],
+      sfs: vec![0.0; N * N * N], ssc: vec![0.0; N * N * N], roll3: vec![0.0; N * N * N], redirect: vec![0.0; N * N * N],
       xsfs: vec![0.0; N * N], xssc: vec![0.0; N * N], bg: vec![0.0; N * N], tg: vec![0.0; N * N * N], x: vec![0.0; N * N],
     };
     for p in 0..N { t.eff[p] = f64::from(grid[p / COLS][p % COLS]) * f64::from(config.costs.effort); }
@@ -88,6 +89,7 @@ impl Tables {
           t.sfs[j] = f64::from(e.sfs_base) * a_sfb;
           t.ssc[j] = f64::from(e.skip_scissors_base) * a_sc;
           t.roll3[j] = f64::from(e.roll_base);
+          t.redirect[j] = f64::from(e.redirect_cost);
           t.tg[j] = t.sfs[j] + t.ssc[j] - t.roll3[j];
         }
       }
@@ -103,6 +105,7 @@ pub struct Ngrams {
   tri: Vec<(u8, u8, u8, f64)>,
   bi_of: Vec<Vec<u32>>,
   tri_of: Vec<Vec<u32>>,
+  overlaps: crate::corpus::Overlaps,
 }
 
 fn is_sym(id: u8) -> bool { (FIRST_SYM..FIRST_DIGIT).contains(&id) }
@@ -137,8 +140,14 @@ impl Ngrams {
     }
     let mut bv: Vec<((u8, u8), f64)> = bi.into_iter().collect();
     let mut tv: Vec<((u8, u8, u8), f64)> = tri.into_iter().collect();
-    trim(&mut bv, bigram_coverage);
     trim(&mut tv, trigram_coverage);
+    let needed: std::collections::HashSet<_> = tv.iter().flat_map(|&((a,b,c),_)| [(a,b),(b,c)]).collect();
+    let all = bv.clone();
+    trim(&mut bv, bigram_coverage);
+    let keep: std::collections::HashSet<_> = bv.iter().map(|x| x.0).collect();
+    bv = all.into_iter().filter(|&((a,b),_)|
+      (is_sym(a) && is_sym(b)) || needed.contains(&(a,b)) || keep.contains(&(a,b))).collect();
+    trim(&mut bv, 1.0);
     let bi: Vec<(u8, u8, f64)> = bv.into_iter().map(|((a, b), w)| (a, b, w)).collect();
     let tri: Vec<(u8, u8, u8, f64)> = tv.into_iter().map(|((a, b, c), w)| (a, b, c, w)).collect();
     let mut bi_of = vec![Vec::new(); NSYM];
@@ -153,7 +162,8 @@ impl Ngrams {
         if is_sym(k) && (j == 0 || ks[j - 1] != k) { tri_of[(k - FIRST_SYM) as usize].push(i as u32); }
       }
     }
-    Ngrams { uni, bi, tri, bi_of, tri_of }
+    let overlaps = crate::corpus::Overlaps::new(stats,tri.iter().map(|&(a,b,c,n)| ([a,b,c],n)),f);
+    Ngrams { uni, bi, tri, bi_of, tri_of, overlaps }
   }
 
   // 기호 누름 수 (글자 100개당)
@@ -404,10 +414,31 @@ impl<'a> Problem<'a> {
     self.t.tg[(pa * N + pb) * N + pc]
   }
 
+  // Shared pair bonus restored once when both neighboring triples redirect.
+  fn overlap(&self, st: &State, i: usize, changed: Option<&Work>) -> f64 {
+    let (a,b,c,_) = self.g.tri[i];
+    let redirects = |a:u8,b:u8,c:u8| {
+      let [x,y,z] = [a,b,c].map(|k| st.pos[k as usize] as usize);
+      !Self::tapped(st,a,b) && !Self::tapped(st,b,c) && self.t.roll3[(x*N+y)*N+z] < 0.0
+    };
+    if !redirects(a,b,c) { return 0.0; }
+    let pair = |x:u8,y:u8| self.t.roll[st.pos[x as usize] as usize*N + st.pos[y as usize] as usize];
+    let mut credit = 0.0;
+    for &(j,w) in &self.g.overlaps.after[i] {
+      if redirects(b,c,self.g.tri[j].2) { credit += pair(b,c)*w; }
+    }
+    if let Some(work) = changed {
+      for &(j,w) in &self.g.overlaps.before[i] {
+        if work.tmark[j] != work.stamp && redirects(self.g.tri[j].0,a,b) { credit += pair(a,b)*w; }
+      }
+    }
+    credit
+  }
+
   pub fn total(&self, st: &State) -> f64 {
     let u: f64 = (0..NSYM).map(|i| self.uni(st, i)).sum();
     let b: f64 = self.g.bi.iter().map(|&(x, y, w)| w * self.bi(st, x, y)).sum();
-    let t: f64 = self.g.tri.iter().map(|&(x, y, z, w)| w * self.tri(st, x, y, z)).sum();
+    let t: f64 = self.g.tri.iter().enumerate().map(|(i,&(x, y, z, w))| w * self.tri(st, x, y, z) - self.overlap(st,i,None)).sum();
     u + b + t
   }
 
@@ -415,7 +446,7 @@ impl<'a> Problem<'a> {
   fn part(&self, st: &State, mv: &Move, w: &mut Work) -> f64 {
     let mut c: f64 = mv.iter().map(|&(i, _)| self.uni(st, i)).sum();
     for &i in &w.bl { let (x, y, wt) = self.g.bi[i as usize]; c += wt * self.bi(st, x, y); }
-    for &i in &w.tl { let (x, y, z, wt) = self.g.tri[i as usize]; c += wt * self.tri(st, x, y, z); }
+    for &i in &w.tl { let (x, y, z, wt) = self.g.tri[i as usize]; c += wt * self.tri(st, x, y, z) - self.overlap(st,i as usize,Some(w)); }
     c
   }
 
@@ -639,12 +670,12 @@ impl<'a> Problem<'a> {
       if Self::tapped(st, x, y) { b.sfb += w * t.xsfs[i]; b.scissors += w * t.xssc[i]; }
       else { b.sfb += w * t.sfb[i]; b.scissors += w * t.sc[i]; b.rolling += w * t.roll[i]; }
     }
-    for &(x, y, z, w) in &self.g.tri {
+    for (i,&(x, y, z, w)) in self.g.tri.iter().enumerate() {
       if Self::tapped(st, x, y) || Self::tapped(st, y, z) { continue; }
       let j = (st.pos[x as usize] as usize * N + st.pos[y as usize] as usize) * N + st.pos[z as usize] as usize;
       b.sfb += w * t.sfs[j];
       b.scissors += w * t.ssc[j];
-      b.rolling += w * t.roll3[j];
+      b.rolling += w * t.roll3[j] + self.overlap(st,i,None);
     }
     b
   }

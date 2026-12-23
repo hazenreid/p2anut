@@ -11,6 +11,7 @@ pub struct CorpusArrays {
   pub freq: Box<[u64]>,
   pub nz_bigrams: Vec<(u8, u8, u64)>,
   pub nz_trigrams: Vec<(u8, u8, u8, u64)>,
+  pub overlaps: Overlaps,
   pub bigram_flat: Vec<usize>,
   pub bigram_offsets: [usize; CHARS + 1],
   pub trigram_flat: Vec<usize>,
@@ -47,11 +48,127 @@ impl CorpusArrays {
   pub fn exclude_ngrams(&mut self, mask: u32) {
     let keep = |id: u8| mask & (1 << id) == 0;
     self.nz_bigrams.retain(|&(a,b,_)| keep(a) && keep(b));
+    let mut indices = vec![None; self.nz_trigrams.len()];
+    let mut next = 0;
+    for (i,&(a,b,c,_)) in self.nz_trigrams.iter().enumerate() {
+      if keep(a) && keep(b) && keep(c) { indices[i] = Some(next); next += 1; }
+    }
+    self.overlaps = self.overlaps.filtered(&indices, next);
     self.nz_trigrams.retain(|&(a,b,c,_)| keep(a) && keep(b) && keep(c));
     (self.bigram_flat, self.bigram_offsets) = index_lists(self.nz_bigrams.iter().map(|&(a,b,_)| vec![a,b]));
     (self.trigram_flat, self.trigram_offsets) = index_lists(self.nz_trigrams.iter().map(|&(a,b,c,_)| vec![a,b,c]));
   }
 
+}
+
+// Directed edges ABC -> BCD. Only visit neighbors of an actual redirect.
+// The reverse index handles a move affecting D alone without double counting
+// edges where both triples changed.
+#[derive(Clone)]
+pub struct Overlaps {
+  pub after: Vec<Vec<(usize, f64)>>,
+  pub before: Vec<Vec<(usize, f64)>>,
+}
+
+impl Overlaps {
+  fn empty(n: usize) -> Self {
+    Self { after: vec![vec![]; n], before: vec![vec![]; n] }
+  }
+
+  fn add(&mut self, i: usize, j: usize, weight: f64) {
+    self.after[i].push((j, weight));
+    self.before[j].push((i, weight));
+  }
+
+  fn filtered(&self, ids: &[Option<usize>], len: usize) -> Self {
+    let mut out = Self::empty(len);
+    for (i, edges) in self.after.iter().enumerate() {
+      if let Some(a) = ids[i] {
+        for &(j,w) in edges { if let Some(b) = ids[j] { out.add(a,b,w); } }
+      }
+    }
+    out
+  }
+
+  pub fn new(stats: &CorpusStats, triples: impl Iterator<Item=([u8;3], f64)>, scale: f64) -> Self {
+    let tri: Vec<_> = triples.collect();
+    let mut out = Self::empty(tri.len());
+    let mut by_first = HashMap::<[u8;2], Vec<(usize,u8,f64)>>::new();
+    for (j,&([b,c,d],n)) in tri.iter().enumerate() {
+      if b != d { by_first.entry([b,c]).or_default().push((j,d,n)); }
+    }
+    for (i,&([a,b,c],left)) in tri.iter().enumerate() {
+      if a == c { continue; }
+      let Some(tails) = by_first.get(&[b,c]) else { continue };
+      let pair = (crate::keycorpus::key_char(b),crate::keycorpus::key_char(c));
+      let total = *stats.bigrams.get(&pair).unwrap_or(&0) as f64 * scale;
+      if total <= 0.0 { continue; }
+      for &(j,d,right) in tails {
+        let weight = match &stats.contexts {
+          Some(q) => *q.quads.get(&[a,b,c,d]).unwrap_or(&0) as f64 * scale,
+          // Older files lack four-key observations. Estimate P(A,D | BC)
+          // by conditional independence, not by treating every ABC as ABCD.
+          None => left * right / total,
+        };
+        if weight > 0.0 { out.add(i,j,weight.min(left).min(right)); }
+      }
+    }
+    out
+  }
+}
+
+impl CorpusArrays {
+  #[inline]
+  pub fn overlap(&self, i: usize, pos: &[u8; CHARS], pc: &crate::precomp::Precomp,
+                 changed: Option<(&[u32],u32)>) -> f64 {
+    let (a,b,c,_) = self.nz_trigrams[i];
+    let [x,y,z] = [a,b,c].map(|id| pos[id as usize] as usize);
+    let mut credit = 0.0;
+    for &(j,w) in &self.overlaps.after[i] {
+      let d = pos[self.nz_trigrams[j].2 as usize];
+      if d != crate::layout::EMPTY && pc.trigram(y,z,d as usize).roll_base < 0.0 {
+        credit += w * f64::from(pc.bigram(y,z).rolling_base);
+      }
+    }
+    if let Some((marks,stamp)) = changed {
+      for &(j,w) in &self.overlaps.before[i] {
+        if marks[j] == stamp { continue; }
+        let prev = pos[self.nz_trigrams[j].0 as usize];
+        if prev != crate::layout::EMPTY && pc.trigram(prev as usize,x,y).roll_base < 0.0 {
+          credit += w * f64::from(pc.bigram(x,y).rolling_base);
+        }
+      }
+    }
+    credit
+  }
+}
+
+// A shared pair BC can only occur in two redirects when both ABC and BCD
+// have three distinct keys. Store just those four-key contexts, sparsely.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Contexts {
+  pub quads: HashMap<[u8; 4], u64>,
+  pub repeats: [u64; 26],
+}
+
+impl Contexts {
+  pub fn record(&mut self, [a,b,c]: [u8;3], d: u8) {
+    if a != b && a != c && b != c && b != d && c != d {
+      *self.quads.entry([a,b,c,d]).or_default() += 1;
+    }
+  }
+
+  pub fn merge(&mut self, other: &Self) {
+    for (a,b) in self.repeats.iter_mut().zip(other.repeats) { *a += b; }
+    for (&k, &n) in &other.quads { *self.quads.entry(k).or_default() += n; }
+  }
+
+  pub fn scaled(&self, factor: f64) -> Self {
+    Self { quads: self.quads.iter().filter_map(|(&k,&n)| {
+      let count = (n as f64 * factor).round() as u64;
+      (count > 0).then_some((k,count))
+    }).collect(), repeats: self.repeats.map(|n| (n as f64 * factor).round() as u64) }
+  }
 }
 
 const CORPUS_MAGIC: &[u8] = b"P2ANUT-CORPUS\0";
@@ -62,6 +179,8 @@ pub struct CorpusStats {
   pub letters: HashMap<char, u64>,
   pub bigrams: HashMap<(char, char), u64>,
   pub trigrams: HashMap<(char, char, char), u64>,
+  // Appended after the original three maps to preserve the taja reader.
+  pub contexts: Option<Contexts>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -69,6 +188,7 @@ pub struct FastCorpus {
   pub letters: Box<[u64; CHARS]>,
   pub bigrams: Box<[u64; CHARS * CHARS]>,
   pub trigrams: Box<[u64]>,
+  pub contexts: Contexts,
   // 공백(연속 공백은 하나로)을 양옆에 따라 나눈 개수. 확인용이며 코퍼스 파일에는 저장하지 않음 (SPACE_CASES 순서). 첫 경우만 셈
   pub space_cases: [u64; SPACE_CASES.len()],
   // 위키 본문만 별도로 세는 심볼/숫자 통계. 기존 베이스용 통계는 그대로 유지.
@@ -92,6 +212,7 @@ impl FastCorpus {
       trigrams: vec![0u64; CHARS * CHARS * CHARS].into_boxed_slice(),
       space_cases: [0; SPACE_CASES.len()],
       layer_keys: None,
+      contexts: Contexts::default(),
     }
   }
 
@@ -122,6 +243,7 @@ impl FastCorpus {
     for (a, b) in self.bigrams.iter_mut().zip(other.bigrams.iter()) { *a += b; }
     for (a, b) in self.trigrams.iter_mut().zip(other.trigrams.iter()) { *a += b; }
     for (a, b) in self.space_cases.iter_mut().zip(other.space_cases.iter()) { *a += b; }
+    self.contexts.merge(&other.contexts);
     if let Some(other) = &other.layer_keys {
       match &mut self.layer_keys {
         Some(keys) => keys.merge(other),
@@ -158,6 +280,7 @@ impl FastCorpus {
 
   pub fn into_stats(self) -> CorpusStats {
     let mut stats = CorpusStats::new();
+    let mut contexts = self.contexts;
     let to_char = |idx: usize| -> char {
       if idx < 26 { (idx as u8 + b'a') as char } else { ' ' }
     };
@@ -179,11 +302,15 @@ impl FastCorpus {
     // 별도 집계에서 특수 키가 포함된 n-gram만 합침. 알파벳/공백-only 수치는 이전과 동일.
     if let Some(keys) = self.layer_keys {
       let extra = keys.into_stats();
+      if let Some(extra) = extra.contexts {
+        contexts.quads.extend(extra.quads.into_iter().filter(|(k,_)| k.iter().any(|&i| i >= CHARS as u8)));
+      }
       let special = |ch: char| ch.is_ascii_punctuation() || ch.is_ascii_digit();
       stats.letters.extend(extra.letters.into_iter().filter(|(c, _)| special(*c)));
       stats.bigrams.extend(extra.bigrams.into_iter().filter(|((a,b), _)| special(*a) || special(*b)));
       stats.trigrams.extend(extra.trigrams.into_iter().filter(|((a,b,c), _)| special(*a) || special(*b) || special(*c)));
     }
+    stats.contexts = Some(contexts);
     stats
   }
 }
@@ -194,12 +321,14 @@ impl CorpusStats {
       letters: HashMap::new(),
       bigrams: HashMap::new(),
       trigrams: HashMap::new(),
+      contexts: None,
     }
   }
 
   // 커버리지 절삭보다 먼저 특수 키를 제외하여 기존 베이스 최적화의 평가 기준을 보존.
   pub fn retain_base_keys(&mut self) {
     let base = |ch: char| ch.is_ascii_lowercase() || ch == ' ';
+    if let Some(x) = &mut self.contexts { x.quads.retain(|k,_| k.iter().all(|&i| i < CHARS as u8)); }
     self.letters.retain(|&c, _| base(c));
     self.bigrams.retain(|&(a,b), _| base(a) && base(b));
     self.trigrams.retain(|&(a,b,c), _| base(a) && base(b) && base(c));
@@ -232,7 +361,8 @@ impl CorpusStats {
     let (bigram_flat, bigram_offsets) = index_lists(nz_bigrams.iter().map(|&(a, b, _)| vec![a, b]));
     let (trigram_flat, trigram_offsets) = index_lists(nz_trigrams.iter().map(|&(a, b, c, _)| vec![a, b, c]));
 
-    CorpusArrays { keys, freq, nz_bigrams, nz_trigrams, bigram_flat, bigram_offsets, trigram_flat, trigram_offsets }
+    let overlaps = Overlaps::new(self, nz_trigrams.iter().map(|&(a,b,c,n)| ([a,b,c],n as f64)), 1.0);
+    CorpusArrays { keys, freq, nz_bigrams, nz_trigrams, overlaps, bigram_flat, bigram_offsets, trigram_flat, trigram_offsets }
   }
 
   // 모든 트라이그램 창 (공백 = id 26). 결과의 창 기준 통계 표시용
@@ -261,6 +391,26 @@ impl CorpusStats {
       letters: blend(&self.letters, ka, &other.letters, kb),
       bigrams: blend(&self.bigrams, ka, &other.bigrams, kb),
       trigrams: blend(&self.trigrams, ka, &other.trigrams, kb),
+      contexts: match (&self.contexts, &other.contexts) {
+        (a, _) if kb == 0.0 => a.as_ref().map(|x| x.scaled(ka)),
+        (_, b) if ka == 0.0 => b.as_ref().map(|x| x.scaled(kb)),
+        (Some(a), Some(b)) => Some(Contexts {
+          quads: blend(&a.quads, ka, &b.quads, kb),
+          repeats: std::array::from_fn(|i| (a.repeats[i] as f64 * ka + b.repeats[i] as f64 * kb).round() as u64),
+        }),
+        _ => None,
+      },
+    }
+  }
+
+  pub fn trim_scoring(&mut self, bigram: f64, trigram: f64) {
+    let original = self.bigrams.clone();
+    self.trim_by_coverage(bigram, trigram);
+    // Never cancel a pair bonus that was discarded by a separate coverage cutoff.
+    for &(a,b,c) in self.trigrams.keys() {
+      for pair in [(a,b),(b,c)] {
+        if let Some(&n) = original.get(&pair) { self.bigrams.insert(pair,n); }
+      }
     }
   }
 
@@ -268,7 +418,7 @@ impl CorpusStats {
     fn trim<K: Eq + std::hash::Hash + Clone + Ord>(map: &mut HashMap<K, u64>, threshold: f64) {
       if map.is_empty() || threshold >= 1.0 { return; }
       let total: u64 = map.values().sum();
-      let limit = (total as f64 * threshold) as u64;
+      let limit = (total as f64 * threshold).ceil() as u64;
       let mut items: Vec<(K, u64)> = map.iter().map(|(k, &v)| (k.clone(), v)).collect();
       // 동률은 키 순으로 정렬: HashMap 순회 순서는 실행마다 달라서, 경계에서 잘리는 항목이 바뀌면 재현이 깨짐
       items.sort_by(|(ka, ca), (kb, cb)| cb.cmp(ca).then_with(|| ka.cmp(kb)));
@@ -293,6 +443,7 @@ impl CorpusStats {
     trim_groups(&mut self.trigrams, trigram, 3, |&(a, b, c)| {
       if b == ' ' { 1 } else if a == ' ' || c == ' ' { 2 } else { 0 }
     });
+
   }
 
   // 파일 형식: CORPUS_MAGIC + 파일 형식 버전(u32) + 파서 버전(u32) + bincode(CorpusStats)
@@ -329,7 +480,13 @@ impl CorpusStats {
     let format = word(magic.len());
     anyhow::ensure!(format == CORPUS_FORMAT, "{path} has corpus format {format}, expected {CORPUS_FORMAT}; rebuild it with `analyze --reset`");
     let parser_version = word(magic.len() + 4);
-    Ok((bincode::deserialize(&bytes[header..])?, parser_version))
+    let mut payload = &bytes[header..];
+    let (letters,bigrams,trigrams) = bincode::deserialize_from(&mut payload)?;
+    let contexts = if payload.is_empty() && ((magic == CORPUS_MAGIC && parser_version < 8)
+        || (magic == crate::keycorpus::CODE_MAGIC && parser_version < 6)) {
+      None
+    } else { bincode::deserialize(payload)? };
+    Ok((Self { letters, bigrams, trigrams, contexts }, parser_version))
   }
 
   // 글자 비율은 a-z끼리, 공백은 글자 100개당 횟수로 따로. n-gram은 공백 없는 것과 공백이 낀 것을 따로 (공백은 _로 표시)
@@ -370,6 +527,27 @@ impl CorpusStats {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn old_corpus_uses_estimates_and_new_one_preserves_observed_overlap() {
+    let mut f = FastCorpus::new();
+    crate::wiki::analyze_bytes(b"rein\nei", &mut f);
+    let stats = f.into_stats();
+    let path = std::env::temp_dir().join(format!("p2anut-legacy-{}.bin",std::process::id()));
+    let mut bytes = CORPUS_MAGIC.to_vec();
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend(7u32.to_le_bytes());
+    bytes.extend(bincode::serialize(&(&stats.letters,&stats.bigrams,&stats.trigrams)).unwrap());
+    std::fs::write(&path,bytes).unwrap();
+    let (old,_) = CorpusStats::load(path.to_str().unwrap()).unwrap();
+    assert!(old.contexts.is_none());
+    let overlap = |s: &CorpusStats| s.to_arrays().overlaps.after.iter().flatten().map(|x| x.1).sum::<f64>();
+    assert_eq!(overlap(&old), 0.5);
+    stats.save(path.to_str().unwrap(),8).unwrap();
+    let (new,_) = CorpusStats::load(path.to_str().unwrap()).unwrap();
+    assert_eq!(overlap(&new), 1.0);
+    std::fs::remove_file(path).unwrap();
+  }
 
   #[test]
   fn trim_breaks_ties_by_key() {
@@ -450,7 +628,9 @@ mod tests {
     a.merge(&b);
     assert_eq!(a, both);
     let (l, bi, tri, sp) = a.to_vecs();
-    assert_eq!(FastCorpus::from_vecs(&l, &bi, &tri, &sp).unwrap(), a);
+    let mut restored = FastCorpus::from_vecs(&l, &bi, &tri, &sp).unwrap();
+    restored.contexts = a.contexts.clone();
+    assert_eq!(restored, a);
     assert!(FastCorpus::from_vecs(&l[..3], &bi, &tri, &sp).is_err());
   }
 

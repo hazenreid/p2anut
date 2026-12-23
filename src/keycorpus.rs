@@ -20,7 +20,7 @@ pub const KEYS: usize = FIRST_DIGIT as usize + 10;
 pub const CODE_MAGIC: &[u8] = b"P2ANUT-CODE\0";
 // 2: 크레이트마다 본체 코드를 모두 읽고 같은 무게로 더함
 // 3: 기호의 같은 키 연속(::)도 빅그램으로 셈
-pub const CODE_VERSION: u32 = 5; // 숫자와 숫자가 낀 n-gram 포함
+pub const CODE_VERSION: u32 = 6; // 네 키가 이어지는 리다이렉트 문맥 포함
 
 // 기호의 번호 (0..32)
 pub fn sym_index(ch: char) -> Option<usize> { SYMBOLS.find(ch).filter(|_| ch.is_ascii()) }
@@ -52,6 +52,7 @@ pub struct KeyCorpus {
   pub unigrams: Box<[u64]>,
   pub bigrams: Box<[u64]>,
   pub trigrams: Box<[u64]>,
+  pub contexts: crate::corpus::Contexts,
 }
 
 impl KeyCorpus {
@@ -59,11 +60,13 @@ impl KeyCorpus {
     Self {
       unigrams: vec![0; KEYS].into_boxed_slice(),
       bigrams: vec![0; KEYS * KEYS].into_boxed_slice(),
+      contexts: Default::default(),
       trigrams: vec![0; KEYS * KEYS * KEYS].into_boxed_slice(),
     }
   }
 
   pub fn merge(&mut self, other: &KeyCorpus) {
+    self.contexts.merge(&other.contexts);
     for (a, b) in self.unigrams.iter_mut().zip(other.unigrams.iter()) { *a += b; }
     for (a, b) in self.bigrams.iter_mut().zip(other.bigrams.iter()) { *a += b; }
     for (a, b) in self.trigrams.iter_mut().zip(other.trigrams.iter()) { *a += b; }
@@ -71,6 +74,7 @@ impl KeyCorpus {
 
   pub fn into_stats(self) -> CorpusStats {
     let mut s = CorpusStats::new();
+    s.contexts = Some(self.contexts);
     for (i, &n) in self.unigrams.iter().enumerate() { if n > 0 { s.letters.insert(key_char(i as u8), n); } }
     for (i, &n) in self.bigrams.iter().enumerate() {
       if n > 0 { s.bigrams.insert((key_char((i / KEYS) as u8), key_char((i % KEYS) as u8)), n); }
@@ -87,13 +91,18 @@ impl KeyCorpus {
 // 키 연속을 이어 가며 셈
 struct Chain<'a> {
   c: &'a mut KeyCorpus,
+  special_only: bool,
   hist: [u8; 3],
   len: usize,
 }
 
 impl Chain<'_> {
   fn commit(&mut self, id: u8) {
+    if id < 26 && self.hist[2] == id { self.c.contexts.repeats[id as usize] += 1; }
     self.c.unigrams[id as usize] += 1;
+    if self.len >= 3 && (!self.special_only || id >= FIRST_SYM || self.hist.iter().any(|&x| x >= FIRST_SYM)) {
+      self.c.contexts.record(self.hist, id);
+    }
     self.hist = [self.hist[1], self.hist[2], id];
     self.len += 1;
     let h = self.hist.map(usize::from);
@@ -106,7 +115,12 @@ impl Chain<'_> {
 
 // 주석을 뺀 코드를 키 연속으로 세어 더함
 pub fn count_text(bytes: &[u8], corpus: &mut KeyCorpus) {
-  let mut c = Chain { c: corpus, hist: [255; 3], len: 0 };
+  count_contexts(bytes, corpus, false);
+}
+
+// Wikipedia's base counter already recorded all letter-only contexts.
+pub fn count_contexts(bytes: &[u8], corpus: &mut KeyCorpus, special_only: bool) {
+  let mut c = Chain { c: corpus, special_only, hist: [255; 3], len: 0 };
   let mut spaces = 0usize;
   let mut i = 0;
   while i < bytes.len() {

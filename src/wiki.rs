@@ -51,6 +51,8 @@ struct Counter<'a> {
 
 impl Counter<'_> {
   fn commit(&mut self, id: u8) {
+    if self.len >= 3 { self.stats.contexts.record(self.hist, id); }
+    if id < 26 && self.hist[2] == id { self.stats.contexts.repeats[id as usize] += 1; }
     self.stats.add_letter(id);
     self.hist = [self.hist[1], self.hist[2], id];
     self.len += 1;
@@ -108,7 +110,7 @@ fn analyze_xml(xml: impl std::io::BufRead, sample: f64, limit: usize, stats: &mu
     let cleaned = cleaner.clean(raw);
     analyze_bytes(cleaned, stats);
     if let Some(keys) = &mut stats.layer_keys {
-      crate::keycorpus::count_text(cleaned, keys);
+      crate::keycorpus::count_contexts(cleaned, keys, true);
     }
     n += 1;
     if progress && n.is_multiple_of(10_000) {
@@ -207,6 +209,7 @@ struct Checkpoint {
   trigrams: Vec<u64>,
   space_cases: Vec<u64>,
   layer_keys: Option<crate::keycorpus::KeyCorpus>,
+  contexts: crate::corpus::Contexts,
 }
 
 impl Checkpoint {
@@ -247,6 +250,7 @@ pub fn analyze_file_parallel(path: &Path, sample: f64, checkpoint: &Path) -> any
   let (boundaries, progress) = if let Some(c) = resumed {
     let mut stats = FastCorpus::from_vecs(&c.letters, &c.bigrams, &c.trigrams, &c.space_cases)?;
     stats.layer_keys = c.layer_keys;
+    stats.contexts = c.contexts;
     let done_n = c.done.iter().filter(|&&d| d).count();
     println!("[Wikipedia Dump] resuming: {done_n}/{} chunks already done (delete {} to start over)", c.done.len(), checkpoint.display());
     (c.boundaries, Progress { stats, counts: c.counts, done: c.done })
@@ -278,7 +282,7 @@ pub fn analyze_file_parallel(path: &Path, sample: f64, checkpoint: &Path) -> any
     let (letters, bigrams, trigrams, space_cases) = p.stats.to_vecs();
     Checkpoint {
       parser_version: dump::PARSER_VERSION, dump_len: len, sample_bits: sample.to_bits(),
-      boundaries: boundaries.clone(), done: p.done.clone(), counts: p.counts, letters, bigrams, trigrams, space_cases, layer_keys: p.stats.layer_keys.clone(),
+      boundaries: boundaries.clone(), done: p.done.clone(), counts: p.counts, letters, bigrams, trigrams, space_cases, layer_keys: p.stats.layer_keys.clone(), contexts: p.stats.contexts.clone(),
     }.save(checkpoint)?;
     let done_n = p.done.iter().filter(|&&d| d).count();
     print!("\r[Wikipedia Dump] {done_n}/{total} chunks ({:.1}%), {} articles          ",
@@ -448,7 +452,7 @@ mod tests {
     let mut done = vec![false; n];
     done[0] = true;
     let checkpoint = Checkpoint { parser_version: dump::PARSER_VERSION, dump_len: len, sample_bits: 1.0f64.to_bits(),
-      boundaries: b.clone(), done, counts: c0, letters, bigrams, trigrams, space_cases, layer_keys: doubled.layer_keys.clone() };
+      boundaries: b.clone(), done, counts: c0, letters, bigrams, trigrams, space_cases, layer_keys: doubled.layer_keys.clone(), contexts: doubled.contexts.clone() };
     checkpoint.save(&cp).unwrap();
 
     let (seq, _) = analyze_sequential(&data[..], 1.0, 0).unwrap();

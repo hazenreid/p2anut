@@ -396,6 +396,9 @@ impl<'a> Optimizer<'a> {
       let e = self.precomp.trigram(base.pos[a as usize] as usize, base.pos[b as usize] as usize, base.pos[c as usize] as usize);
       old_tg.0 += cnt as f64 * f64::from(e.sfs_base);
       old_tg.1 += cnt as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 {
+        old_tg.1 += self.corpus_arrays.overlap(idx, &base.pos, self.precomp, Some((&ws.tg_mark, ws.session)));
+      }
       old_tg.2 += cnt as f64 * f64::from(e.skip_scissors_base);
     }
 
@@ -423,6 +426,9 @@ impl<'a> Optimizer<'a> {
       let e = self.precomp.trigram(temp_pos[a as usize] as usize, temp_pos[b as usize] as usize, temp_pos[c as usize] as usize);
       new_tg.0 += cnt as f64 * f64::from(e.sfs_base);
       new_tg.1 += cnt as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 {
+        new_tg.1 += self.corpus_arrays.overlap(idx, &temp_pos, self.precomp, Some((&ws.tg_mark, ws.session)));
+      }
       new_tg.2 += cnt as f64 * f64::from(e.skip_scissors_base);
     }
 
@@ -430,8 +436,8 @@ impl<'a> Optimizer<'a> {
     let ps = part_sfb      + new_bg.0 + new_tg.0;
     let pr = part_rolling  + new_bg.1 + new_tg.1;
     let pc = part_scissors + new_bg.2 + new_tg.2;
-    result.total = self.norm.total_score(pe, ps, pr, pc, cur_l, cur_r);
     result.score = Score { effort: pe, sfb: ps, rolling: pr, scissors: pc };
+    result.total = self.norm.layout_total(result.score, cur_l, cur_r, &temp_pos);
     result.slots[p1] = v2;
     result.slots[p2] = v1;
     if v2 < CHARS as u8 { result.pos[v2 as usize] = p1 as u8; }
@@ -493,6 +499,9 @@ impl<'a> Optimizer<'a> {
       let e = self.precomp.trigram(base.pos[a as usize] as usize, base.pos[b as usize] as usize, base.pos[c as usize] as usize);
       old_tg.0 += cnt as f64 * f64::from(e.sfs_base);
       old_tg.1 += cnt as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 {
+        old_tg.1 += self.corpus_arrays.overlap(idx, &base.pos, self.precomp, Some((&ws.tg_mark, ws.session)));
+      }
       old_tg.2 += cnt as f64 * f64::from(e.skip_scissors_base);
     }
 
@@ -522,6 +531,9 @@ impl<'a> Optimizer<'a> {
       let e = self.precomp.trigram(temp_pos[a as usize] as usize, temp_pos[b as usize] as usize, temp_pos[c as usize] as usize);
       new_tg.0 += cnt as f64 * f64::from(e.sfs_base);
       new_tg.1 += cnt as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 {
+        new_tg.1 += self.corpus_arrays.overlap(idx, &temp_pos, self.precomp, Some((&ws.tg_mark, ws.session)));
+      }
       new_tg.2 += cnt as f64 * f64::from(e.skip_scissors_base);
     }
 
@@ -529,8 +541,8 @@ impl<'a> Optimizer<'a> {
     let ps = part_sfb      + new_bg.0 + new_tg.0;
     let pr = part_rolling  + new_bg.1 + new_tg.1;
     let pc = part_scissors + new_bg.2 + new_tg.2;
-    result.total = self.norm.total_score(pe, ps, pr, pc, cur_l, cur_r);
     result.score = Score { effort: pe, sfb: ps, rolling: pr, scissors: pc };
+    result.total = self.norm.layout_total(result.score, cur_l, cur_r, &temp_pos);
     result.slots[p1] = n1; result.slots[p2] = n2; result.slots[p3] = n3;
     if n1 < CHARS as u8 { result.pos[n1 as usize] = p1 as u8; }
     if n2 < CHARS as u8 { result.pos[n2 as usize] = p2 as u8; }
@@ -615,6 +627,9 @@ impl<'a> Optimizer<'a> {
       let e = self.precomp.trigram(base.pos[a as usize] as usize, base.pos[b as usize] as usize, base.pos[c as usize] as usize);
       old_tg.0 += cnt as f64 * f64::from(e.sfs_base);
       old_tg.1 += cnt as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 {
+        old_tg.1 += self.corpus_arrays.overlap(idx, &base.pos, self.precomp, Some((&ws.tg_mark, ws.session)));
+      }
       old_tg.2 += cnt as f64 * f64::from(e.skip_scissors_base);
     }
 
@@ -648,14 +663,17 @@ impl<'a> Optimizer<'a> {
       let e = self.precomp.trigram(temp_pos[a as usize] as usize, temp_pos[b as usize] as usize, temp_pos[c as usize] as usize);
       new_sfs   += cnt as f64 * f64::from(e.sfs_base);
       new_troll += cnt as f64 * f64::from(e.roll_base);
+      if e.roll_base < 0.0 {
+        new_troll += self.corpus_arrays.overlap(idx, &temp_pos, self.precomp, Some((&ws.tg_mark, ws.session)));
+      }
       new_tsciss += cnt as f64 * f64::from(e.skip_scissors_base);
     }
     let pe = part_effort + new_effort;
     let ps = part_sfb   + new_sfb + new_sfs;
     let pr = part_rolling + new_roll + new_troll;
     let pc = part_scissors + new_sciss + new_tsciss;
-    result.total = self.norm.total_score(pe, ps, pr, pc, cur_l, cur_r);
     result.score = Score { effort: pe, sfb: ps, rolling: pr, scissors: pc };
+    result.total = self.norm.layout_total(result.score, cur_l, cur_r, &temp_pos);
 
     for (idx, &p) in swap_pos.iter().enumerate().take(k) {
       let id = perm[idx];

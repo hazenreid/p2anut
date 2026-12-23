@@ -48,6 +48,9 @@ fn load_corpus(corpus_path: &Path, min_parser: u32) -> anyhow::Result<CorpusStat
     anyhow::bail!("{} was built with parser v{parser_version}, which does not count spaces the way scoring needs (v{min_parser}+); rebuild it with `analyze --reset`",
       corpus_path.display());
   }
+  if stats.contexts.is_none() {
+    println!("[Corpus] estimating redirect overlaps from trigrams; analyze --reset collects exact four-key counts");
+  }
   if parser_version != dump::PARSER_VERSION {
     println!("[Load Corpus] warning: built with parser v{parser_version}, current is v{}; rebuild with `analyze --reset` for the current rules", dump::PARSER_VERSION);
   }
@@ -63,7 +66,7 @@ fn load_or_analyze(result_path: &Path, config: &Config, reset: bool, min_parser:
 // 최적화·채점용: 빈도가 낮은 빅/트라이그램을 config 기준으로 잘라 냄
 fn for_scoring(mut stats: CorpusStats, config: &Config) -> CorpusStats {
   stats.retain_base_keys();
-  stats.trim_by_coverage(config.bigram_coverage, config.trigram_coverage);
+  stats.trim_scoring(config.bigram_coverage, config.trigram_coverage);
   stats
 }
 
@@ -276,7 +279,7 @@ fn run_optimize(result_path: &Path, config: &Config, english: &CorpusStats, rese
   Ok(())
 }
 
-// analyze + optimize + symbols 1: 코퍼스가 없거나 --reset이면 분석하고, 글자 배열을 최적화한 뒤 1등을 베이스로 심볼 레이어까지.
+// analyze + optimize + layers all: 베이스 상위 5개의 통합 비용 비교.
 // Ctrl-C로 최적화를 멈췄으면 심볼 레이어는 건너뜀
 fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<()> {
   let english = load_or_analyze(result_path, config, reset, MIN_LAYER_PARSER)?;
@@ -286,7 +289,7 @@ fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<(
     return Ok(());
   }
   println!();
-  cmd_layers(result_path, config, &[])
+  cmd_layers(result_path, config, &["all".into()])
 }
 
 // 심볼 레이어 최적화: 저장된 결과 N번(기본 1, results와 같은 순서) 또는 배열 파일을 베이스로
@@ -309,14 +312,25 @@ fn cmd_symbols(result_path: &Path, config: &Config, args: &[String]) -> anyhow::
   symbols::optimize(result_path, config, &base, &label)
 }
 
+fn layer_code(dir: &Path, config: &Config) -> anyhow::Result<code::CodeCorpus> {
+  if config.code_share == 0.0 {
+    return Ok(code::CodeCorpus { letters: CorpusStats::new(), symbols: CorpusStats::new() });
+  }
+  code::load_or_build(dir, config)
+}
+
 fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::Result<()> {
   let args: Vec<_> = args.iter().filter(|a| a.as_str() != "--reset").collect();
-  anyhow::ensure!(args.len() <= 1 && args.iter().all(|a| !a.starts_with("--")), "usage: <result_path> layers [N|layout_file]");
+  anyhow::ensure!(args.len() <= 1 && args.iter().all(|a| !a.starts_with("--")), "usage: <result_path> layers [all|N|layout_file]");
   let target = args.first().map_or("1", |s| s.as_str());
   let english = load_corpus(&result_path.join(&config.corpus_file), MIN_LAYER_PARSER)?;
-  let code = code::load_or_build(result_path, config)?;
+  let code = layer_code(result_path, config)?;
   let s = Scoring::new(&english, Some(&code.letters), config);
   let rare = s.arrays.rare_mask(3);
+  if target == "all" {
+    let bases = saved_results(result_path, config, Some(&s))?;
+    return layers::compare_bases(result_path,config,&bases,&english,&code.symbols,rare);
+  }
   let (mut base, label) = if let Ok(n) = target.parse::<usize>() {
     let results = saved_results(result_path, config, Some(&s))?;
     anyhow::ensure!((1..=results.len()).contains(&n), "no such 24-key result: run optimize first");
@@ -343,12 +357,12 @@ fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::R
 
 fn cmd_layers_score(result_path: &Path, config: &Config, files: &[String]) -> anyhow::Result<()> {
   let english = load_corpus(&result_path.join(&config.corpus_file), MIN_LAYER_PARSER)?;
-  let code = code::load_or_build(result_path, config)?;
-  let rare = Scoring::new(&english, Some(&code.letters), config).arrays.rare_mask(3);
-  layers::score_files(config, files, &english, &code.symbols, rare)
+  let code = layer_code(result_path, config)?;
+  let scoring = Scoring::new(&english, Some(&code.letters), config);
+  layers::score_files(config, files, &english, &code.symbols, &scoring)
 }
 
-const USAGE: &str = "[analyze|optimize|run|results|score <layout_file>...|sensitivity [layout_file]...|analyze-code|layers [N|layout_file]|layers-score <layers_file>...|symbols [layout_file]|symbols-score <symbols_file>...] [--reset]";
+const USAGE: &str = "[analyze|optimize|run|results|score <layout_file>...|sensitivity [layout_file]...|analyze-code|layers [all|N|layout_file]|layers-score <layers_file>...|symbols [layout_file]|symbols-score <symbols_file>...] [--reset]";
 
 fn main() -> anyhow::Result<()> {
   ctrlc::set_handler(move || {
@@ -466,6 +480,7 @@ mod tests {
     let mut config = crate::config::load_config(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"))).unwrap();
     (config.bigram_coverage, config.trigram_coverage) = (1.0, 1.0);
     // 손 비율 감점은 섞은 뒤의 비율로 매겨 평균이 되지 않으므로 끔
+    config.finger_penalty = 0.0;
     (config.min_hand_usage, config.hand_hard_limit) = (0.0, Some(0.0));
     let english = crate::test_util::stats();
     let mut f = crate::corpus::FastCorpus::new();

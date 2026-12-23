@@ -102,7 +102,7 @@ fn number_shapes() -> NumberShapes {
 }
 
 #[derive(Clone)]
-struct Gram { keys: [u8; 3], len: usize, weight: f64 }
+struct Gram { keys: [u8; 4], len: usize, weight: f64 }
 struct Ngrams {
   uni: [f64; KEYS],
   grams: Vec<Gram>,
@@ -123,18 +123,54 @@ impl Ngrams {
     let mut tri = Vec::new();
     for (&(a,b), &n) in &stats.bigrams {
       if let (Some(a), Some(b)) = (keycorpus::char_key(a), keycorpus::char_key(b)) {
-        if movable(a) || movable(b) { bi.push(([a,b,0], n as f64 * scale)); }
+        if movable(a) || movable(b) { bi.push(([a,b,0,0], n as f64 * scale)); }
       }
     }
     for (&(a,b,c), &n) in &stats.trigrams {
       if let (Some(a), Some(b), Some(c)) = (keycorpus::char_key(a), keycorpus::char_key(b), keycorpus::char_key(c)) {
-        if movable(a) || movable(b) || movable(c) { tri.push(([a,b,c], n as f64 * scale)); }
+        if movable(a) || movable(b) || movable(c) { tri.push(([a,b,c,0], n as f64 * scale)); }
       }
     }
-    symbols::trim(&mut bi, bigram);
+    // Keep every possible held transition, even when movement coverage is low.
+    // Repeated rare letters are absent from the base movement statistics.
+    if let Some(q) = &stats.contexts {
+      for (i,&n) in q.repeats.iter().enumerate() {
+        if n > 0 && movable(i as u8) { bi.push(([i as u8,i as u8,0,0], n as f64 * scale)); }
+      }
+    }
     symbols::trim(&mut tri, trigram);
-    let grams: Vec<Gram> = bi.into_iter().map(|(keys,weight)| Gram {keys,len:2,weight})
+    let needed: std::collections::HashSet<_> = tri.iter().flat_map(|&([a,b,c,_],_)| [[a,b],[b,c]]).collect();
+    let all = bi.clone();
+    symbols::trim(&mut bi, bigram);
+    let keep: std::collections::HashSet<_> = bi.iter().map(|x| x.0).collect();
+    bi = all.into_iter().filter(|&([a,b,_,_],_)|
+      (movable(a) && movable(b)) || needed.contains(&[a,b]) || keep.contains(&[a,b,0,0])).collect();
+    symbols::trim(&mut bi, 1.0);
+    let mut grams: Vec<Gram> = bi.into_iter().map(|(keys,weight)| Gram {keys,len:2,weight})
       .chain(tri.into_iter().map(|(keys,weight)| Gram {keys,len:3,weight})).collect();
+    // A run can leave a layer without a tap. Include a fixed base suffix
+    // when the first redirect crosses from the layer back to BASE.
+    let mut triples: Vec<_> = grams.iter().filter(|g| g.len == 3)
+      .map(|g| ([g.keys[0],g.keys[1],g.keys[2]],g.weight)).collect();
+    let movable_len = triples.len();
+    let mut fixed = stats.clone();
+    fixed.retain_base_keys();
+    fixed.trim_scoring(bigram,trigram);
+    for (&(a,b,c), &n) in &fixed.trigrams {
+      let ids = [a,b,c].map(|ch| keycorpus::char_key(ch).unwrap());
+      if !ids.iter().copied().any(movable) { triples.push((ids,n as f64 * scale)); }
+    }
+    triples[movable_len..].sort_by_key(|x| x.0);
+    let overlap = crate::corpus::Overlaps::new(&stats, triples.iter().copied(), scale);
+    for (i,edges) in overlap.after.iter().take(movable_len).enumerate() {
+      let [a,b,c] = triples[i].0;
+      for &(j,weight) in edges {
+        let d = triples[j].0[2];
+        // Entering a nonbase layer always breaks a roll.
+        if (!movable(b) && movable(c)) || (!movable(c) && movable(d)) { continue; }
+        grams.push(Gram {keys:[a,b,c,d],len:4,weight});
+      }
+    }
     let mut of: [Vec<usize>; KEYS] = std::array::from_fn(|_| Vec::new());
     for (i, g) in grams.iter().enumerate() {
       for &id in &g.keys[..g.len] {
@@ -387,8 +423,15 @@ impl<'a> Problem<'a> {
     self.g.uni[id]*(self.effort_cost(p)+self.entry_cost(layer(p)))
   }
   fn gram_cost(&self,st:&State,g:&Gram)->f64 {
-    let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);
+    let [a,b,c,d]=g.keys.map(|id|st.loc[id as usize]);
     let i=phys(a)*N+phys(b);
+    if g.len == 4 {
+      if tapped(a,b) || tapped(b,c) || tapped(c,d) { return 0.0; }
+      let bc = phys(b)*N+phys(c);
+      return if self.t.roll3[i*N+phys(c)] < 0.0 && self.t.roll3[bc*N+phys(d)] < 0.0 {
+        -g.weight*self.t.roll[bc]
+      } else { 0.0 };
+    }
     if g.len==2 {
       // A held run on ADJUST saves both activation actions, just as a held
       // RAISE/LOWER run saves its single activation. Cross-layer movement
@@ -466,6 +509,7 @@ impl<'a> Problem<'a> {
 
   fn report(&self,st:&State) {
     let mut effort=0.0;let mut taps=0.0;let mut sfb=0.0;let mut scissors=0.0;let mut roll=0.0;
+    let mut redirects=0.0;
     let mut tap_count=[0.0;LAYER_NAMES.len()];
     for id in 0..KEYS {
       let p=st.loc[id];let f=self.g.uni[id];
@@ -473,16 +517,17 @@ impl<'a> Problem<'a> {
       if layer(p)!=BASE{tap_count[layer(p)]+=f;taps+=f*self.entry_cost(layer(p));}
     }
     for g in &self.g.grams{
-      let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);let i=phys(a)*N+phys(b);let w=g.weight;
+      if g.len == 4 { roll -= self.gram_cost(st,g); continue; }
+      let [a,b,c,_]=g.keys.map(|id|st.loc[id as usize]);let i=phys(a)*N+phys(b);let w=g.weight;
       if g.len==2{
         if held(a,b){tap_count[layer(b)]-=w;taps-=w*self.entry_cost(layer(b));}
         if tapped(a,b){sfb+=w*self.t.xsfs[i];scissors+=w*self.t.xssc[i];}
         else{sfb+=w*self.t.sfb[i];scissors+=w*self.t.sc[i];roll+=w*self.t.roll[i];}
       }else if !tapped(a,b)&&!tapped(b,c){
-        let j=i*N+phys(c);sfb+=w*self.t.sfs[j];scissors+=w*self.t.ssc[j];roll+=w*self.t.roll3[j];
+        let j=i*N+phys(c);sfb+=w*self.t.sfs[j];scissors+=w*self.t.ssc[j];roll+=w*self.t.roll3[j];redirects+=w*self.t.redirect[j];
       }
     }
-    println!("cost={:.3} effort={effort:.3} taps={taps:.3} sfb={sfb:.3} scissors={scissors:.3} rolling={:.3} (per 100 letters, movable-key events)",self.total(st),-roll);
+    println!("cost={:.3} effort={effort:.3} taps={taps:.3} sfb={sfb:.3} scissors={scissors:.3} roll-bonus={:.3} redirect={redirects:.3} (per 100 letters, movable-key events)",self.total(st),-roll-redirects);
     println!("layer entries: raise={:.2} lower={:.2} adjust={:.2}; pair alignment violations={}",tap_count[RAISE],tap_count[LOWER],tap_count[ADJUST],self.violations(st));
   }
 }
@@ -531,7 +576,12 @@ pub fn optimize(dir:&Path,config:&Config,base:&Layout,label:&str,english:&Corpus
   let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
   g.print_frequencies(rare,config.code_share);
   let t=Tables::new(config);
-  let p=Problem::new(base,&g,&t,config)?;
+  let st = search_base(dir,config,base,label,&g,&t)?;
+  save_winner(dir,&st)
+}
+
+fn search_base(dir:&Path, config:&Config, base:&Layout, label:&str, g:&Ngrams, t:&Tables) -> Result<State> {
+  let p=Problem::new(base,g,t,config)?;
   let out=dir.join("layers.txt");
   // 이전 파일 이름은 해당 베이스와 새 제약에 맞는 경우에만 시작점으로 사용.
   let seed=[out.clone(), dir.join(format!("layers-{label}.txt"))].into_iter()
@@ -539,22 +589,64 @@ pub fn optimize(dir:&Path,config:&Config,base:&Layout,label:&str,english:&Corpus
     .find(|(b,s)| b.slots==base.slots&&p.valid(s)&&p.violations(s)==0).map(|(_,s)|s);
   let st=p.search(config,seed)?;
   anyhow::ensure!(p.valid(&st)&&p.violations(&st)==0,"optimizer returned an invalid layout");
-  let result=text(&st);
+  Ok(st)
+}
+
+fn save_winner(dir:&Path, st:&State) -> Result<()> {
+  let out=dir.join("layers.txt");
+  let result=text(st);
   let tmp=out.with_extension("txt.tmp");std::fs::write(&tmp,&result)?;std::fs::rename(&tmp,&out)?;
   print!("{result}");
   Ok(())
 }
-pub fn score_files(config:&Config,files:&[String],english:&CorpusStats,code:&CorpusStats,rare:u32)->Result<()> {
+
+// Layer movement and base costs are both normalized per 100 alphabetic letters.
+// Keep the last published layout intact until all selected bases have finished.
+pub fn compare_bases(dir:&Path, config:&Config, bases:&[Layout], english:&CorpusStats, code:&CorpusStats, rare:u32) -> Result<()> {
+  let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
+  let t=Tables::new(config);
+  let mut winner: Option<(usize,f64,State)> = None;
+  let seed = fastrand::u64(..);
+  for (i,base) in bases.iter().take(5).enumerate() {
+    if base.total <= crate::layout::PENALTY_SCORE { continue; }
+    let rank = i+1;
+    println!("[Layers] base #{rank}");
+    fastrand::seed(seed);
+    let st = search_base(dir,config,base,&rank.to_string(),&g,&t)?;
+    if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) {
+      println!("[Layers] comparison interrupted; layers.txt unchanged");
+      return Ok(());
+    }
+    let base_cost = crate::score::cost_per_100(base.total);
+    let extra = Problem::new(base,&g,&t,config)?.total(&st);
+    let combined = base_cost + extra;
+    println!("[Layers] #{rank} base={base_cost:.4} layers={extra:.4} combined={combined:.4}");
+    if winner.as_ref().is_none_or(|(_,best,_)| combined < *best) {
+      winner = Some((rank,combined,st));
+    }
+  }
+  let (rank,total,st) = winner.context("no eligible saved bases; run optimize first")?;
+  println!("[Layers] best combined: base #{rank} ({total:.4})");
+  save_winner(dir,&st)
+}
+
+pub fn score_files(config:&Config,files:&[String],english:&CorpusStats,code:&CorpusStats,scoring:&crate::Scoring)->Result<()> {
+  let rare = scoring.arrays.rare_mask(3);
   anyhow::ensure!(!files.is_empty(),"usage: <result_path> layers-score <layers_file>...");
   let t=Tables::new(config);
   let g=Ngrams::new(english,code,config.code_share,rare,config.bigram_coverage,config.trigram_coverage);
   g.print_frequencies(rare,config.code_share);
   for f in files {
-    let (base,st)=parse(&std::fs::read_to_string(f).with_context(||format!("reading {f}"))?)?;
+    let (mut base,st)=parse(&std::fs::read_to_string(f).with_context(||format!("reading {f}"))?)?;
     anyhow::ensure!(base.base_ok(rare),"{f}: base does not match current rare letters");
+    scoring.score(&mut base);
     let p=Problem::new(&base,&g,&t,config)?;
     anyhow::ensure!(p.valid(&st)&&p.violations(&st)==0,"{f}: placement or pair-rule violation");
     println!("[{f}]");print!("{}",text(&st));p.report(&st);
+    if base.total > crate::layout::PENALTY_SCORE {
+      let cost = crate::score::cost_per_100(base.total);
+      println!("base={cost:.4} combined={:.4}",cost+p.total(&st));
+    } else { println!("combined=DISQUALIFIED"); }
   } Ok(())
 }
 
@@ -598,6 +690,20 @@ mod tests{
     let g=Ngrams::new(&en,&code,0.0,0,1.0,1.0);
     assert_eq!(g.uni[id(',')],50.0);assert_eq!(g.uni[id(';')],0.0);
   }
+  #[test]
+  fn coverage_does_not_remove_held_transitions() {
+    let mut code = keycorpus::KeyCorpus::new();
+    keycorpus::count_text(b"aaaa::!!::!!::::: qqq 1230", &mut code);
+    let stats = code.into_stats();
+    let rare = 1 << (b'q' - b'a');
+    let grams = Ngrams::new(&stats,&stats,0.0,rare,0.01,0.01);
+    for (a,b,n) in [('q','q',2),('1','2',1),('3','0',1),(':',':',6)] {
+      let pair = [a,b].map(|c| keycorpus::char_key(c).unwrap());
+      let count: f64 = grams.grams.iter().filter(|g| g.len==2 && g.keys[..2]==pair).map(|g| g.weight).sum();
+      assert!((count - n as f64 * 100.0 / 7.0).abs() < 1e-6);
+    }
+  }
+
   #[test]
   fn taps_only_on_entering_or_switching_nonbase_layers(){
     assert!(!tapped(0,1));assert!(tapped(0,30));assert!(!tapped(30,31));assert!(tapped(30,60));assert!(tapped(60,30));assert!(!tapped(60,0));
