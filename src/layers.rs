@@ -1,17 +1,29 @@
-// Joint optimization of the 24-key base and its two one-shot layers.
-// Numeric and paired-symbol groups move atomically; all other movable keys are
-// evaluated with the original physical cost tables and layer-transition costs.
+// Optimize RAISE, LOWER and ADJUST around the fixed 24-key base.
+// Numbers are fixed, the four control keys and paired symbols move as groups.
+// ADJUST has a higher entry cost and five movable unpaired symbols.
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::Path;
 use crate::{config::Config, corpus::CorpusStats, keycorpus::{self, FIRST_DIGIT, FIRST_SYM, KEYS, SPACE}, layout::{Layout, EMPTY, is_center_slot}, symbols::{self, Tables}};
 
 const N: usize = 30;
-const ALL: usize = 90;
+const ALL: usize = 120;
 const BASE: usize = 0;
 const RAISE: usize = 1;
 const LOWER: usize = 2;
+const ADJUST: usize = 3;
+const LAYER_NAMES: [&str; 4] = ["BASE", "RAISE", "LOWER", "ADJUST"];
+// Digits are indexed by their value: 0 is directly to the right of 9.
+const FIXED_DIGITS: [u8; 10] = [89, 66, 67, 68, 76, 77, 78, 86, 87, 88];
+// Left top four and left bottom three. Position 113 is the MEDIA toggle.
+const ADJUST_SLOTS: [u8; 7] = [90, 91, 92, 93, 110, 111, 112];
+const ADJUST_SYMBOLS: usize = 5;
+const ADJUST_FIXED: [(usize, &str); 20] = [
+  (95, "INS"), (96, "F7"), (97, "F8"), (98, "F9"), (99, "F12"),
+  (100, "HOME"), (101, "PGDN"), (102, "PGUP"), (103, "END"),
+  (105, "CAPS"), (106, "F4"), (107, "F5"), (108, "F6"), (109, "F11"),
+  (113, "MEDIA"), (115, "DEL"), (116, "F1"), (117, "F2"), (118, "F3"), (119, "F10"),
+];
 const GROUP_PENALTY: f64 = 5.0;
 const ARROWS: [(usize, &str); 4] = [(70, "LEFT"), (71, "DOWN"), (72, "UP"), (73, "RIGHT")];
 // Printable IDs stay unchanged. Four extra IDs represent the movable control row.
@@ -25,14 +37,12 @@ fn layer(loc: u8) -> usize { loc as usize / N }
 fn phys(loc: u8) -> usize { loc as usize % N }
 fn is_symbol(k: u8) -> bool { (FIRST_SYM..FIRST_DIGIT).contains(&k) }
 fn is_digit(k: u8) -> bool { (FIRST_DIGIT..KEYS as u8).contains(&k) }
-fn arrow(loc: usize) -> Option<&'static str> { ARROWS.iter().find(|&&(p, _)| p == loc).map(|&(_, name)| name) }
+fn fixed(loc: usize) -> Option<&'static str> {
+  ARROWS.iter().chain(ADJUST_FIXED.iter()).find(|&&(p, _)| p == loc).map(|&(_, name)| name)
+}
 fn is_special(k: u8) -> bool { (FIRST_SPECIAL..GRID_KEYS as u8).contains(&k) }
 fn lower_slots() -> Vec<u8> {
-  (LOWER*N..ALL).filter(|&p| !is_center_slot(phys(p as u8)) && arrow(p).is_none()).map(|p|p as u8).collect()
-}
-fn special_rows() -> Vec<[u8;4]> {
-  [0,1,2].into_iter().flat_map(|r| [0,6].into_iter().map(move |c| (LOWER*N+r*10+c) as u8))
-    .filter(|&p| arrow(p as usize).is_none()).map(|p|[p,p+1,p+2,p+3]).collect()
+  (LOWER*N..ADJUST*N).filter(|&p| !is_center_slot(phys(p as u8)) && fixed(p).is_none()).map(|p|p as u8).collect()
 }
 fn lower_group_ids() -> [u8;LOWER_GROUP_LEN] {
   std::array::from_fn(|i| FIRST_DIGIT+i as u8)
@@ -65,74 +75,30 @@ struct Pair {
   places: Vec<[u8; 2]>,
 }
 
-// Strict right-hand 3×3 for 1..9. Only the three-column offset,
-// the horizontal/vertical directions, 0 on the spare right-hand column,
-// and the special row may change.
+// The ten number keys never move; only the control row can move above or
+// below the arrows. Keep the grouped relocation code for displaced symbols.
 struct NumberShapes {
-  placements: Vec<LowerPlacement>,
-  local: HashMap<[u8;9],Vec<LowerPlacement>>,
+  placements: [LowerPlacement; 2],
 }
 
 impl NumberShapes {
-  fn core(p: &LowerPlacement) -> [u8;9] {
-    p[1..10].try_into().unwrap()
-  }
-  fn add(&mut self, digits: [u8;10], rows: &[[u8;4]]) {
-    for row in rows {
-      if row.iter().any(|p|digits.contains(p)) {continue;}
-      let mut p=[EMPTY;LOWER_GROUP_LEN];
-      p[..10].copy_from_slice(&digits);
-      p[10..].copy_from_slice(row);
-      self.placements.push(p);
-    }
-  }
-  fn contains(&self, p: &LowerPlacement) -> bool {
-    self.placements.binary_search(p).is_ok()
-  }
-  fn random(&self, rng:&mut fastrand::Rng) -> LowerPlacement {
+  fn contains(&self, p: &LowerPlacement) -> bool { self.placements.contains(p) }
+  fn random(&self, rng: &mut fastrand::Rng) -> LowerPlacement {
     self.placements[rng.usize(..self.placements.len())]
   }
-  fn nearby(&self, current: &LowerPlacement, rng:&mut fastrand::Rng) -> LowerPlacement {
-    // Tune 0 and the special row without disturbing the ordered 3×3.
-    if rng.bool() {
-      if let Some(choices)=self.local.get(&Self::core(current)) {
-        return choices[rng.usize(..choices.len())];
-      }
-    }
-    self.random(rng)
+  fn nearby(&self, current: &LowerPlacement) -> LowerPlacement {
+    if *current == self.placements[0] { self.placements[1] } else { self.placements[0] }
   }
 }
 
 fn number_shapes() -> NumberShapes {
-  let slots=lower_slots();
-  let rows=special_rows();
-  let mut shapes=NumberShapes {placements:Vec::new(),local:HashMap::new()};
-  // Left-home arrows rule out a left-hand 3×3. Use either of the two
-  // consecutive three-column ranges on the right hand.
-  for first_col in [6,7] {
-    for vertical_reverse in [false,true] {
-      for horizontal_reverse in [false,true] {
-        let mut digits=[EMPTY;10];
-        for n in 1..=9 {
-          let (r,c)=((n-1)/3,(n-1)%3);
-          let r=if vertical_reverse {2-r}else{r};
-          let c=first_col+if horizontal_reverse {2-c}else{c};
-          digits[n]=(LOWER*N+r*10+c) as u8;
-        }
-        for &zero in &slots {
-          if phys(zero)%10<6 || digits[1..].contains(&zero){continue;}
-          digits[0]=zero;
-          shapes.add(digits,&rows);
-        }
-      }
-    }
-  }
-  shapes.placements.sort_unstable();
-  shapes.placements.dedup();
-  for &p in &shapes.placements {
-    shapes.local.entry(NumberShapes::core(&p)).or_default().push(p);
-  }
-  shapes
+  let placements = [60u8, 80].map(|start| {
+    let mut p = [EMPTY; LOWER_GROUP_LEN];
+    p[..10].copy_from_slice(&FIXED_DIGITS);
+    p[10..].copy_from_slice(&[start, start+1, start+2, start+3]);
+    p
+  });
+  NumberShapes { placements }
 }
 
 #[derive(Clone)]
@@ -197,8 +163,7 @@ struct Problem<'a> {
   g: &'a Ngrams,
   t: &'a Tables,
   tap_cost: f64,
-  base_extra: f64,
-  zero_off_home_extra: f64,
+  adjust_entry_multiplier: f64,
   slots: Vec<u8>,
   pairs: Vec<Pair>,
   paired: [bool; KEYS],
@@ -209,10 +174,8 @@ impl<'a> Problem<'a> {
   fn new(base: &'a Layout, g: &'a Ngrams, t: &'a Tables, config: &Config) -> Result<Self> {
     let rare = (0..26).filter(|&i| base.pos[i] == EMPTY).fold(0u32, |mask,i| mask | 1<<i);
     anyhow::ensure!(base.base_ok(rare) && rare.count_ones() == 3, "expected 24 outer base keys");
-    let slots: Vec<u8> = (0..ALL).filter(|&p| {
-      if p < N { is_center_slot(p) }
-      else { !is_center_slot(p % N) && arrow(p).is_none() }
-    }).map(|p| p as u8).collect();
+    let slots: Vec<u8> = (RAISE*N..LOWER*N).filter(|&p| !is_center_slot(p % N)).map(|p|p as u8)
+      .chain(lower_slots()).chain(ADJUST_SLOTS).collect();
     let mut pairs = Vec::new();
     let mut paired = [false;KEYS];
     for (list, ordered) in [(&config.symbols.pairs, true), (&config.symbols.loose_pairs, false)] {
@@ -225,36 +188,40 @@ impl<'a> Problem<'a> {
         for l in [RAISE,LOWER] {
           for (a,b) in symbols::placements(ordered) {
             let p = [(l*N) as u8+a,(l*N) as u8+b];
-            if p.iter().all(|loc| slots.contains(loc)) { places.push(p); }
+            if p.iter().all(|loc| slots.contains(loc) && !FIXED_DIGITS.contains(loc)) { places.push(p); }
           }
         }
         anyhow::ensure!(!places.is_empty(), "no legal placement for {pair}");
         pairs.push(Pair {ids,places});
       }
     }
+    anyhow::ensure!((FIRST_SYM..FIRST_DIGIT).filter(|&id| !paired[id as usize]).count() >= ADJUST_SYMBOLS,
+      "ADJUST needs five unpaired symbols; keep pairs on RAISE/LOWER");
     let tap_cost = t.eff.iter().copied().fold(f64::INFINITY, f64::min);
-    Ok(Self {base,rare,g,t,tap_cost,base_extra:f64::from(config.symbols.base_slot_extra),zero_off_home_extra:f64::from(config.symbols.zero_off_home_extra),slots,pairs,paired,shapes:number_shapes()})
+    Ok(Self {base,rare,g,t,tap_cost,adjust_entry_multiplier:f64::from(config.symbols.adjust_entry_multiplier),
+      slots,pairs,paired,shapes:number_shapes()})
   }
 
   fn allowed(&self, p: u8, id: u8) -> bool {
-    if id == EMPTY { return layer(p) == BASE; }
+    if id == EMPTY { return layer(p) == ADJUST; }
     match layer(p) {
-      BASE => is_symbol(id) && !self.paired[id as usize],
       RAISE => is_symbol(id) || (id < 26 && self.rare & (1 << id) != 0),
       LOWER => is_symbol(id) || is_digit(id) || is_special(id),
+      ADJUST => is_symbol(id) && !self.paired[id as usize],
       _ => false,
     }
   }
 
   fn valid(&self, st: &State) -> bool {
-    if !self.base.slots.iter().enumerate().all(|(p,&id)| id == EMPTY || st.grid[p] == id) { return false; }
-    for p in 0..ALL {
+    if st.grid[..N] != self.base.slots { return false; }
+    for p in N..ALL {
       if self.slots.contains(&(p as u8)) {
         if !self.allowed(p as u8,st.grid[p]) { return false; }
-      } else if p>=N && st.grid[p]!=EMPTY { return false; }
+      } else if st.grid[p]!=EMPTY { return false; }
     }
     let lower: LowerPlacement = lower_group_ids().map(|id|st.loc[id as usize]);
     self.shapes.contains(&lower)
+      && ADJUST_SLOTS.iter().filter(|&&p| is_symbol(st.grid[p as usize])).count() == ADJUST_SYMBOLS
       && self.pairs.iter().all(|p| p.places.contains(&p.ids.map(|id| st.loc[id as usize])))
   }
 
@@ -288,10 +255,12 @@ impl<'a> Problem<'a> {
       let rare:Vec<u8>=(0..26).filter(|&i| self.rare & (1<<i)!=0).collect();
       if rr.len()<rare.len() {continue;}
       for (&p,id) in rr.iter().zip(rare) {grid[p as usize]=id;}
-      // The single spare slot is always a base inner position.
-      let inner:Vec<u8>=self.slots.iter().copied().filter(|&p| layer(p)==BASE).collect();
-      let blank=inner[rng.usize(..inner.len())];
-      let mut free:Vec<_>=self.slots.iter().copied().filter(|&p| p!=blank && grid[p as usize]==EMPTY).collect();
+      // Exactly two of the seven ADJUST candidates are unused; anywhere
+      // else every available slot must be occupied.
+      let mut adjust=ADJUST_SLOTS;
+      rng.shuffle(&mut adjust);
+      let blanks=&adjust[..ADJUST_SLOTS.len()-ADJUST_SYMBOLS];
+      let mut free:Vec<_>=self.slots.iter().copied().filter(|p| !blanks.contains(p) && grid[*p as usize]==EMPTY).collect();
       let mut rest:Vec<_>=(FIRST_SYM..FIRST_DIGIT).filter(|&id| !self.paired[id as usize]).collect();
       if free.len()!=rest.len(){continue;}
       rng.shuffle(&mut free);rng.shuffle(&mut rest);
@@ -406,22 +375,25 @@ impl<'a> Problem<'a> {
     }
     let ids=lower_group_ids();
     let current=ids.map(|id|st.loc[id as usize]);
-    self.relocate_lower(st,&self.shapes.nearby(&current,rng))
+    self.relocate_lower(st,&self.shapes.nearby(&current))
   }
 
-  fn effort_cost(&self,id:usize,p:u8)->f64 {
-    self.t.eff[phys(p)]+if layer(p)==BASE {self.base_extra} else {0.0}
-      + if id==FIRST_DIGIT as usize && phys(p)/10!=1 {self.zero_off_home_extra}else{0.0}
+  fn effort_cost(&self,p:u8)->f64 { self.t.eff[phys(p)] }
+  fn entry_cost(&self,l:usize)->f64 {
+    match l { BASE=>0.0, ADJUST=>self.tap_cost*self.adjust_entry_multiplier, _=>self.tap_cost }
   }
   fn uni_cost(&self,st:&State,id:usize)->f64 {
     let p=st.loc[id];
-    self.g.uni[id]*(self.effort_cost(id,p)+if layer(p)==BASE{0.0}else{self.tap_cost})
+    self.g.uni[id]*(self.effort_cost(p)+self.entry_cost(layer(p)))
   }
   fn gram_cost(&self,st:&State,g:&Gram)->f64 {
     let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);
     let i=phys(a)*N+phys(b);
     if g.len==2 {
-      g.weight*((if tapped(a,b){self.t.x[i]}else{self.t.bg[i]})-(if held(a,b){self.tap_cost}else{0.0}))
+      // A held run on ADJUST saves both activation actions, just as a held
+      // RAISE/LOWER run saves its single activation. Cross-layer movement
+      // retains the existing skip-gram approximation (no rolling bonus).
+      g.weight*((if tapped(a,b){self.t.x[i]}else{self.t.bg[i]})-(if held(a,b){self.entry_cost(layer(b))}else{0.0}))
     }else if tapped(a,b)||tapped(b,c){0.0}else{g.weight*self.t.tg[i*N+phys(c)]}
   }
   fn total(&self,st:&State)->f64 {
@@ -494,16 +466,16 @@ impl<'a> Problem<'a> {
 
   fn report(&self,st:&State) {
     let mut effort=0.0;let mut taps=0.0;let mut sfb=0.0;let mut scissors=0.0;let mut roll=0.0;
-    let mut tap_count=[0.0;3];
+    let mut tap_count=[0.0;LAYER_NAMES.len()];
     for id in 0..KEYS {
       let p=st.loc[id];let f=self.g.uni[id];
-      effort+=f*self.effort_cost(id,p);
-      if layer(p)!=BASE{tap_count[layer(p)]+=f;taps+=f*self.tap_cost;}
+      effort+=f*self.effort_cost(p);
+      if layer(p)!=BASE{tap_count[layer(p)]+=f;taps+=f*self.entry_cost(layer(p));}
     }
     for g in &self.g.grams{
       let [a,b,c]=g.keys.map(|id|st.loc[id as usize]);let i=phys(a)*N+phys(b);let w=g.weight;
       if g.len==2{
-        if held(a,b){tap_count[layer(b)]-=w;taps-=w*self.tap_cost;}
+        if held(a,b){tap_count[layer(b)]-=w;taps-=w*self.entry_cost(layer(b));}
         if tapped(a,b){sfb+=w*self.t.xsfs[i];scissors+=w*self.t.xssc[i];}
         else{sfb+=w*self.t.sfb[i];scissors+=w*self.t.sc[i];roll+=w*self.t.roll[i];}
       }else if !tapped(a,b)&&!tapped(b,c){
@@ -511,18 +483,18 @@ impl<'a> Problem<'a> {
       }
     }
     println!("cost={:.3} effort={effort:.3} taps={taps:.3} sfb={sfb:.3} scissors={scissors:.3} rolling={:.3} (per 100 letters, movable-key events)",self.total(st),-roll);
-    println!("layer taps: raise={:.2} lower={:.2}; pair alignment violations={}",tap_count[RAISE],tap_count[LOWER],self.violations(st));
+    println!("layer entries: raise={:.2} lower={:.2} adjust={:.2}; pair alignment violations={}",tap_count[RAISE],tap_count[LOWER],tap_count[ADJUST],self.violations(st));
   }
 }
 
 fn text(st:&State)->String {
   let mut out=String::new();
-  for (l,name) in ["BASE","RAISE","LOWER"].iter().enumerate(){
+  for (l,name) in LAYER_NAMES.iter().enumerate(){
     out.push_str(name);out.push('\n');
     for r in 0..3{
       let row:Vec<String>=(0..10).map(|c|{
         let p=l*N+r*10+c;let id=st.grid[p];
-        if let Some(k)=arrow(p){k.into()}else if is_special(id){SPECIALS[(id-FIRST_SPECIAL) as usize].into()}else if id==EMPTY{"·".into()}else if id==SPACE{"␣".into()}else{keycorpus::key_char(id).to_string()}
+        if let Some(k)=fixed(p){k.into()}else if is_special(id){SPECIALS[(id-FIRST_SPECIAL) as usize].into()}else if id==EMPTY{"·".into()}else if id==SPACE{"␣".into()}else{keycorpus::key_char(id).to_string()}
       }).collect();
       out.push_str(&row.join(" "));out.push('\n');
     }
@@ -531,16 +503,16 @@ fn text(st:&State)->String {
 }
 fn parse(s:&str)->Result<(Layout,State)> {
   let lines:Vec<_>=s.lines().filter(|l|!l.trim().is_empty()).collect();
-  anyhow::ensure!(lines.len()==12,"expected BASE, RAISE, LOWER with three rows each");
+  anyhow::ensure!(lines.len()==LAYER_NAMES.len()*4,"expected BASE, RAISE, LOWER, ADJUST with three rows each");
   let mut grid=[EMPTY;ALL];let mut base_text=String::new();
-  for (l,name) in ["BASE","RAISE","LOWER"].iter().enumerate() {
+  for (l,name) in LAYER_NAMES.iter().enumerate() {
     anyhow::ensure!(lines[l*4].trim()==*name,"expected {name}");
     for r in 0..3{
       let keys:Vec<_>=lines[l*4+r+1].split_whitespace().collect();
       anyhow::ensure!(keys.len()==10,"expected ten slots per row");
       for (c,&token) in keys.iter().enumerate(){
         let p=l*N+r*10+c;
-        if let Some(k)=arrow(p){anyhow::ensure!(token==k,"expected fixed arrow {k}");continue;}
+        if let Some(k)=fixed(p){anyhow::ensure!(token==k,"expected fixed key {k}");continue;}
         let id=if token=="·"{EMPTY}else if token=="␣"{SPACE}else if let Some(i)=SPECIALS.iter().position(|&k|k==token){FIRST_SPECIAL+i as u8}else{
           let mut chars=token.chars();let ch=chars.next().context("empty token")?;
           anyhow::ensure!(chars.next().is_none(),"invalid key token {token}");
@@ -591,46 +563,26 @@ mod tests{
   use super::*;
   fn cfg()->Config{crate::config::load_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/config.toml"))).unwrap()}
   #[test]
-  fn shapes_are_strict_right_hand_3x3_with_separate_zero() {
+  fn digits_are_fixed_and_only_control_row_moves() {
     let shapes=number_shapes();
     let slots=lower_slots();
-    assert_eq!(shapes.placements.len(),48);
+    assert_eq!(shapes.placements.len(),2);
     for p in &shapes.placements {
-      assert!(p[..10].iter().all(|&loc|phys(loc)%10>=6));
+      assert_eq!(p[..10], [89,66,67,68,76,77,78,86,87,88]);
       assert!(p.iter().all(|&loc|slots.contains(&loc)));
       let mut v=p.to_vec();v.sort_unstable();v.dedup();
       assert_eq!(v.len(),LOWER_GROUP_LEN);
-      // The right-hand 3×3 occupies every right row, so the 4-key
-      // special row must be above or below the fixed arrows.
       assert!(p[10..]==[60,61,62,63] || p[10..]==[80,81,82,83]);
-      let mut core=p[1..10].to_vec();core.sort_unstable();
-      let first=core[0];
-      assert!(first==66||first==67);
-      assert_eq!(core,(0..3).flat_map(|r|(0..3).map(move |c|first+r*10+c)).collect::<Vec<_>>());
-      let row_step=i16::from(p[4])-i16::from(p[1]);
-      let col_step=i16::from(p[2])-i16::from(p[1]);
-      assert!(row_step.abs()==10 && col_step.abs()==1);
-      for n in 1..=9 {
-        assert_eq!(i16::from(p[n]),i16::from(p[1])+((n-1)/3) as i16*row_step+((n-1)%3) as i16*col_step);
+      for i in 0..10 {
+        let mut bad=*p;bad[i]=if p[i]==69 {79}else{69};
+        assert!(!shapes.contains(&bad));
       }
+      let next=shapes.nearby(p);
+      assert_eq!(next[..10],p[..10]);assert_ne!(next[10..],p[10..]);
     }
-    // 0 must use the spare column on the same hand. The special row can
-    // move above/below arrows.
-    let left_zero=[63,66,67,68,76,77,78,86,87,88,80,81,82,83];
-    assert!(!shapes.contains(&left_zero));
-    for zero in [69,79,89] {
-      let keypad=[zero,66,67,68,76,77,78,86,87,88,80,81,82,83];
-      assert!(shapes.contains(&keypad));
-    }
-    let keypad=[76,67,68,69,77,78,79,87,88,89,60,61,62,63];
-    assert!(shapes.contains(&keypad));
-    let keypad=[79,88,87,86,78,77,76,68,67,66,80,81,82,83];
-    assert!(shapes.contains(&keypad));
-    // Reject the previous two-hand row result, and reserve fixed arrows/inner columns.
-    let old=[77,83,82,81,80,79,89,88,87,86,60,61,62,63];
-    assert!(!shapes.contains(&old));
-    let mut bad=keypad;bad[0]=70;assert!(!shapes.contains(&bad));
-    let mut bad=keypad;bad[0]=84;assert!(!shapes.contains(&bad));
+    assert_eq!(fixed(100),Some("HOME"));assert_eq!(fixed(101),Some("PGDN"));
+    assert_eq!(fixed(102),Some("PGUP"));assert_eq!(fixed(103),Some("END"));
+    assert_eq!(fixed(113),Some("MEDIA"));
   }
   #[test]
   fn layer_frequency_uses_wikipedia_and_code_symbols() {
@@ -650,6 +602,7 @@ mod tests{
   fn taps_only_on_entering_or_switching_nonbase_layers(){
     assert!(!tapped(0,1));assert!(tapped(0,30));assert!(!tapped(30,31));assert!(tapped(30,60));assert!(tapped(60,30));assert!(!tapped(60,0));
     assert!(held(30,31));assert!(!held(30,60));assert!(!held(0,1));
+    assert!(tapped(0,90));assert!(tapped(30,90));assert!(held(90,91));assert!(!tapped(90,91));
   }
   #[test]
   fn moves_preserve_slots_groups_and_delta(){
@@ -673,18 +626,25 @@ mod tests{
         assert!(p.valid(&next));
         let d=p.delta(&st,&next,&mut w);
         assert!((d-(p.total(&next)-p.total(&st))).abs()<1e-7);
-        assert_eq!(next.grid[..N].iter().filter(|&&id|is_symbol(id)).count(),5);
+        assert_eq!(next.grid[..N],base.slots);
         assert_eq!(next.grid[N..2*N].iter().filter(|&&id|is_symbol(id)).count(),21);
-        assert_eq!(next.grid[2*N..].iter().filter(|&&id|is_symbol(id)).count(),6);
+        assert_eq!(next.grid[2*N..3*N].iter().filter(|&&id|is_symbol(id)).count(),6);
+        assert_eq!(next.grid[3*N..].iter().filter(|&&id|is_symbol(id)).count(),5);
+        assert_eq!(next.loc[FIRST_DIGIT as usize..FIRST_DIGIT as usize+10],FIXED_DIGITS);
+        assert_eq!(ADJUST_SLOTS.iter().filter(|&&p|next.grid[p as usize]==EMPTY).count(),2);
         st=next;tested+=1;
       }
     }
     assert!(tested>100);
-    let home=76u8;
-    let top=66u8;
-    let zero=FIRST_DIGIT as usize;
-    assert!((p.effort_cost(zero,top)-t.eff[phys(top)]-p.zero_off_home_extra).abs()<1e-9);
-    assert_eq!(p.effort_cost(zero,home),t.eff[phys(home)]);
+    assert_eq!(p.entry_cost(BASE),0.0);
+    assert_eq!(p.entry_cost(RAISE),p.tap_cost);
+    assert_eq!(p.entry_cost(LOWER),p.tap_cost);
+    assert_eq!(p.entry_cost(ADJUST),2.0*p.tap_cost);
+    // ADJUST's reserved function keys cannot be repurposed as symbols.
+    let mut bad=text(&st).replace("MEDIA","·");
+    assert!(parse(&bad).is_err());
+    bad=text(&st).replace("ADJUST","MEDIA");
+    assert!(parse(&bad).is_err());
   }
   #[test]
   fn search_outputs_a_shape_aligned_valid_layout() {
