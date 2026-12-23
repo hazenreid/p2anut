@@ -279,7 +279,7 @@ fn run_optimize(result_path: &Path, config: &Config, english: &CorpusStats, rese
   Ok(())
 }
 
-// analyze + optimize + layers all: 베이스 상위 5개의 통합 비용 비교.
+// analyze + optimize + layers 1: BASE 순위로 1위를 확정한 뒤 레이어만 탐색.
 // Ctrl-C로 최적화를 멈췄으면 심볼 레이어는 건너뜀
 fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<()> {
   let english = load_or_analyze(result_path, config, reset, MIN_LAYER_PARSER)?;
@@ -289,7 +289,7 @@ fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<(
     return Ok(());
   }
   println!();
-  cmd_layers(result_path, config, &["all".into()])
+  cmd_layers(result_path, config, &[])
 }
 
 // 심볼 레이어 최적화: 저장된 결과 N번(기본 1, results와 같은 순서) 또는 배열 파일을 베이스로
@@ -334,6 +334,7 @@ fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::R
   let (mut base, label) = if let Ok(n) = target.parse::<usize>() {
     let results = saved_results(result_path, config, Some(&s))?;
     anyhow::ensure!((1..=results.len()).contains(&n), "no such 24-key result: run optimize first");
+    println!("[Layers] base #{n}");
     (results[n-1], n.to_string())
   } else {
     let stem = Path::new(target).file_stem().map_or_else(|| "layout".into(), |s| s.to_string_lossy().into_owned());

@@ -18,7 +18,9 @@
 - 기존 괄호·따옴표 등 심볼 페어는 RAISE/LOWER 안에서 대칭·정렬 규칙을 지킵니다. 숫자와 ADJUST 기능키는 움직이지 않습니다. 특수키의 빈도는 코퍼스에 없으므로 심볼·문자·숫자의 비용으로 특수키 그룹의 위치가 결정됩니다.
 - 기본 비용(노력값, SFB, 시저스, 롤링)과 원샷 탭 모델을 재사용합니다. ADJUST 진입 비용은 `[symbols].adjust_entry_multiplier`(기본 2.0) × 일반 원샷 탭 비용입니다. 같은 레이어에 연속 입력하면 진입 비용은 처음 한 번만 셉니다. 서로 다른 레이어 진입 시 기존 스킵그램 비용을 적용합니다. 숫자 0의 홈행 보너스는 고정 배치이므로 제거했습니다.
 - MEDIA의 미디어키, ADJUST의 고정 기능키와 엄지키는 최적화 대상이 아닙니다. 펌웨어를 자동 변경하지 않습니다.
-- `run`과 `layers all`은 저장된 BASE 상위 5개까지 같은 난수 시드로 레이어를 각각 탐색합니다. 알파벳 100자당 BASE 비용과 레이어 추가 비용을 합산해 가장 낮은 조합을 `layers.txt`에 저장합니다. `results`의 BASE 순위는 그대로 유지됩니다. 비교 도중 중단하면 기존 `layers.txt`를 유지합니다. 후보 수만큼 탐색 시간이 늘어날 수 있습니다.
+- `run`과 `layers`는 BASE 1위를 고정하고 그 배열의 레이어만 탐색합니다. 심볼 비용은 BASE 선택에 영향을 주지 않습니다. 이미 BASE가 저장되어 있으면 `layers 1`로 레이어만 다시 계산할 수 있습니다.
+- 통합 레이어 탐색은 BASE 하나당 기본 최대 80회입니다. `[symbols].layer_max_starts`와 `[sa].max_starts` 중 작은 값을 적용하며, 배치가 끝날 때 최저 비용을 `stop_after_hits`회 찾았으면 일찍 종료합니다.
+- 명시적으로 실행하는 `layers all`은 저장된 BASE 상위 5개까지 같은 난수 시드로 레이어를 각각 탐색합니다. 알파벳 100자당 BASE 비용과 레이어 추가 비용을 합산해 가장 낮은 조합을 `layers.txt`에 저장합니다. `results`의 BASE 순위는 그대로 유지됩니다. 비교 도중 중단하면 기존 `layers.txt`를 유지합니다. 후보 수만큼 탐색 시간이 늘어날 수 있습니다.
 - `layers [N|layout_file]`은 BASE를 고정하고 통합 탐색합니다. 기존 27키 배열 파일은 빈도 하위 3개가 모두 가운데 열에 있을 때 바깥 키를 보존하며 변환할 수 있습니다. 결과는 항상 `layers.txt`로 저장하고 끝에는 BASE/RAISE/LOWER/ADJUST 배열만 출력합니다. 이전 3레이어 결과는 새 제약과 달라 시작점으로 사용하지 않습니다. 새 형식의 결과는 베이스가 일치하고 현재 배치 제약을 충족하면 시작점으로 재사용합니다. `layers-score <file>`로 검증/채점합니다.
 - 레이어 최적화에는 위키 파서 v7 이상 코퍼스가 필요합니다. 기존 v6 코퍼스는 `analyze --reset`으로 한 번 다시 분석하세요. 위키 본문과 Rust 코드의 심볼·숫자·알파벳 통계를 설정된 비율로 혼합하며, 최적화 시작 시 배치 대상의 빈도를 출력합니다. 베이스 알파벳 통계와 최적화 기준은 그대로입니다.
 - 코드·영어 비율이 달라져 빈도 하위 3개가 바뀌면 베이스를 다시 최적화해야 합니다.
@@ -73,7 +75,7 @@
 ```bash
 cargo run --release -- <result_path> analyze     # 코퍼스 분석 → <result_path>/corpus.bin
 cargo run --release -- <result_path> optimize    # 최적화 → <result_path>/<result_file> (기본 설정은 result-outer.bin)
-cargo run --release -- <result_path> run         # analyze + optimize + layers all (코퍼스가 없으면 분석, 24키 베이스와 통합 레이어 출력)
+cargo run --release -- <result_path> run         # analyze + optimize + layers 1 (코퍼스가 없으면 분석, 24키 베이스와 통합 레이어 출력)
 cargo run --release -- <result_path> results     # 저장된 결과 출력
 cargo run --release -- <result_path> score mine.txt   # 내 배열을 저장된 결과 1등과 같은 기준으로 채점
 cargo run --release -- <result_path> sensitivity mine.txt   # 점수 설정값에 결과가 얼마나 민감한지 점검

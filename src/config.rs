@@ -279,6 +279,8 @@ pub struct SymbolsConfig {
   pub loose_pairs: Vec<String>,
   // 담금질 한 번의 이동 횟수 (여러 번 시작하는 규칙은 [sa]의 starts_per_batch, stop_after_hits, max_starts)
   pub steps: usize,
+  // 통합 레이어 전용 상한. BASE 탐색 횟수에는 영향을 주지 않음.
+  pub layer_max_starts: usize,
   // 예전 자리 (이제 [code]의 corpus_file, crates). 남아 있으면 옮기라고 알려 줌
   #[serde(rename = "code_corpus_file")]
   old_corpus_file: Option<toml::Value>,
@@ -294,6 +296,7 @@ impl Default for SymbolsConfig {
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
       loose_pairs: ["'\"", ":;", "/\\"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
+      layer_max_starts: 80,
       old_corpus_file: None,
       old_crates: None,
     }
@@ -308,6 +311,7 @@ impl SymbolsConfig {
     }
     if self.base_slot_extra < 0.0 { anyhow::bail!("symbols.base_slot_extra must be non-negative"); }
     if !self.adjust_entry_multiplier.is_finite() || self.adjust_entry_multiplier <= 1.0 { anyhow::bail!("symbols.adjust_entry_multiplier must be finite and > 1"); }
+    if self.layer_max_starts == 0 { anyhow::bail!("symbols.layer_max_starts must be > 0"); }
     if self.steps == 0 { anyhow::bail!("symbols.steps must be > 0"); }
     let mut seen = String::new();
     for p in self.pairs.iter().chain(&self.loose_pairs) {
@@ -681,13 +685,14 @@ wikipedia_download = true
     assert_eq!((c.symbols.pairs.len(), c.symbols.loose_pairs[0].as_str(), c.code.crates.len(), c.code.crates[0].as_str()), (4, "'\"", 40, "tauri"));
     let c = config(&format!("{url}[code]\ncrates = [\"syn\"]\n[symbols]\nsteps = 5\n"));
     c.validate().unwrap();
+    assert_eq!(c.symbols.layer_max_starts, 80);
     assert_eq!((c.code.crates.len(), c.code.corpus_file.as_str(), c.symbols.base_slot_extra, c.symbols.steps), (1, "code.bin", 3.0, 5));
     // config.toml의 값은 기본값과 같음
     let file = config(url);
     assert_eq!(format!("{:?}", file.symbols), format!("{:?}", SymbolsConfig::default()));
     assert_eq!(format!("{:?}", file.code), format!("{:?}", CodeConfig::default()));
     for bad in [r#"pairs = ["(("]"#, r#"pairs = ["()"]
-loose_pairs = ["(\""]"#, "steps = 0", "base_slot_extra = -1.0", "adjust_entry_multiplier = 1.0", r#"pairs = ["(1"]"#] {
+loose_pairs = ["(\""]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra = -1.0", "adjust_entry_multiplier = 1.0", r#"pairs = ["(1"]"#] {
       assert!(config(&format!("{url}[symbols]\n{bad}\n")).validate().is_err(), "{bad}");
     }
     for bad in ["crates = []", r#"crates = ["a/b"]"#, "corpus_file = \"\""] {

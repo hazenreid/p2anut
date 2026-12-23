@@ -150,6 +150,10 @@ impl Ngrams {
       .chain(tri.into_iter().map(|(keys,weight)| Gram {keys,len:3,weight})).collect();
     // A run can leave a layer without a tap. Include a fixed base suffix
     // when the first redirect crosses from the layer back to BASE.
+    // BASE -> non-BASE always requires a tap, so these triples and any
+    // overlapping four-key correction containing them always score zero.
+    // Prune only after coverage selection and bigram retention.
+    grams.retain(|g| g.len == 2 || !g.keys[..g.len].windows(2).any(|w| !movable(w[0]) && movable(w[1])));
     let mut triples: Vec<_> = grams.iter().filter(|g| g.len == 3)
       .map(|g| ([g.keys[0],g.keys[1],g.keys[2]],g.weight)).collect();
     let movable_len = triples.len();
@@ -166,8 +170,6 @@ impl Ngrams {
       let [a,b,c] = triples[i].0;
       for &(j,weight) in edges {
         let d = triples[j].0[2];
-        // Entering a nonbase layer always breaks a roll.
-        if (!movable(b) && movable(c)) || (!movable(c) && movable(d)) { continue; }
         grams.push(Gram {keys:[a,b,c,d],len:4,weight});
       }
     }
@@ -483,8 +485,9 @@ impl<'a> Problem<'a> {
     let mut hits=0;
     let mut best=seed.filter(|s|self.valid(s)&&self.violations(s)==0).map(|s|(self.total(&s),s));
     let start=std::time::Instant::now();
-    while starts<sa.max_starts {
-      let seeds:Vec<_>=(0..sa.starts_per_batch.min(sa.max_starts-starts)).map(|_|fastrand::u64(..)).collect();
+    let limit=sa.max_starts.min(config.symbols.layer_max_starts);
+    while starts<limit {
+      let seeds:Vec<_>=(0..sa.starts_per_batch.min(limit-starts)).map(|_|fastrand::u64(..)).collect();
       let initial=if starts==0{seed}else{None};
       let results:Vec<Result<Option<(f64,State)>>>=seeds.par_iter().enumerate().map(|(i,&s)|{
         let mut rng=fastrand::Rng::with_seed(s);
@@ -501,7 +504,7 @@ impl<'a> Problem<'a> {
           }
         }
       }
-      println!("[Layers] {starts} starts, best {:.3} x{hits} ({:.1}s)",best.map_or(f64::NAN,|b|b.0),start.elapsed().as_secs_f32());
+      println!("[Layers] {starts}/{limit} starts, best {:.3} x{hits} ({:.1}s)",best.map_or(f64::NAN,|b|b.0),start.elapsed().as_secs_f32());
       if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed)||hits>=sa.stop_after_hits{break;}
     }
     best.map(|(_,s)|s).context("no valid layer layout found; increase search steps or check pair constraints")
@@ -691,6 +694,19 @@ mod tests{
     assert_eq!(g.uni[id(',')],50.0);assert_eq!(g.uni[id(';')],0.0);
   }
   #[test]
+  fn forced_taps_prune_only_zero_cost_long_grams() {
+    let mut corpus=keycorpus::KeyCorpus::new();
+    keycorpus::count_text(b"a,bc,def", &mut corpus);
+    let stats=corpus.into_stats();
+    let grams=Ngrams::new(&stats,&stats,0.0,0,1.0,1.0);
+    let has=|s:&str| {
+      let ids:Vec<_>=s.chars().map(|c|keycorpus::char_key(c).unwrap()).collect();
+      grams.grams.iter().any(|g| g.keys[..g.len]==ids)
+    };
+    assert!(has("a,") && has(",bc") && has(",def"));
+    assert!(!has("a,b") && !has("bc,") && !has("a,bc"));
+  }
+  #[test]
   fn coverage_does_not_remove_held_transitions() {
     let mut code = keycorpus::KeyCorpus::new();
     keycorpus::count_text(b"aaaa::!!::!!::::: qqq 1230", &mut code);
@@ -752,6 +768,30 @@ mod tests{
     bad=text(&st).replace("ADJUST","MEDIA");
     assert!(parse(&bad).is_err());
   }
+  #[test]
+  fn default_layers_keep_the_top_rescored_base() {
+    let mut config=cfg();
+    config.code_share=0.0;
+    config.symbols.steps=25_000;
+    config.symbols.layer_max_starts=3;
+    config.sa.starts_per_batch=2;
+    config.sa.max_starts=8;
+    config.sa.stop_after_hits=4;
+    let dir=std::env::temp_dir().join(format!("p2anut-top-base-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let english=crate::test_util::stats();
+    english.save(dir.join(&config.corpus_file).to_str().unwrap(),crate::dump::PARSER_VERSION).unwrap();
+    let scoring=crate::Scoring::new(&english,None,&config);
+    fastrand::seed(47);
+    let bases:Vec<_>=(0..5).map(|_|Layout::make_random_outer(scoring.arrays.rare_mask(3),&[],0)).collect();
+    crate::layout::save_results(&bases,dir.join(&config.result_file).to_str().unwrap()).unwrap();
+    let ranked=crate::saved_results(&dir,&config,Some(&scoring)).unwrap();
+    crate::cmd_layers(&dir,&config,&[]).unwrap();
+    let (base,_)=parse(&std::fs::read_to_string(dir.join("layers.txt")).unwrap()).unwrap();
+    assert_eq!(base.slots,ranked[0].slots);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
   #[test]
   fn search_outputs_a_shape_aligned_valid_layout() {
     let mut config=cfg();
