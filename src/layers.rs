@@ -1,6 +1,6 @@
 // Optimize RAISE, LOWER and ADJUST around the fixed 24-key base.
 // Numbers are fixed, the four control keys and paired symbols move as groups.
-// ADJUST has a higher entry cost and five movable unpaired symbols.
+// ADJUST has a higher entry cost and five movable symbols, including complete pairs.
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::path::Path;
@@ -223,7 +223,7 @@ impl<'a> Problem<'a> {
         let ids = [v[0],v[1]];
         for &id in &ids { paired[id as usize] = true; }
         let mut places = Vec::new();
-        for l in [RAISE,LOWER] {
+        for l in [RAISE,LOWER,ADJUST] {
           for (a,b) in symbols::placements(ordered) {
             let p = [(l*N) as u8+a,(l*N) as u8+b];
             if p.iter().all(|loc| slots.contains(loc) && !FIXED_DIGITS.contains(loc)) { places.push(p); }
@@ -242,8 +242,8 @@ impl<'a> Problem<'a> {
         pairs.push(Pair {ids,places});
       }
     }
-    anyhow::ensure!((FIRST_SYM..FIRST_DIGIT).filter(|&id| !paired[id as usize]).count() >= ADJUST_SYMBOLS,
-      "ADJUST needs five unpaired symbols; keep pairs on RAISE/LOWER");
+    anyhow::ensure!((FIRST_SYM..FIRST_DIGIT).filter(|&id| !paired[id as usize]).count() >= ADJUST_SYMBOLS % 2,
+      "ADJUST needs at least one unpaired symbol for its five slots");
     let tap_cost = t.eff.iter().copied().fold(f64::INFINITY, f64::min);
     Ok(Self {base,rare,g,t,tap_cost,adjust_entry_multiplier:f64::from(config.symbols.adjust_entry_multiplier),
       slots,pairs,paired,shapes:number_shapes()})
@@ -254,7 +254,7 @@ impl<'a> Problem<'a> {
     match layer(p) {
       RAISE => is_symbol(id) || (id < 26 && self.rare & (1 << id) != 0),
       LOWER => is_symbol(id) || is_digit(id) || is_special(id),
-      ADJUST => is_symbol(id) && !self.paired[id as usize],
+      ADJUST => is_symbol(id),
       _ => false,
     }
   }
@@ -274,7 +274,7 @@ impl<'a> Problem<'a> {
 
   fn violations(&self, st:&State) -> usize {
     // Identical alignment rules from symbols.rs, independently per layer.
-    [RAISE, LOWER].into_iter().map(|l| {
+    [RAISE, LOWER, ADJUST].into_iter().map(|l| {
       let p: Vec<(usize,usize)> = self.pairs.iter().filter_map(|p| {
         let [a,b] = p.ids.map(|id| st.loc[id as usize]);
         (layer(a)==l && layer(b)==l).then_some((phys(a),phys(b)))
@@ -289,9 +289,14 @@ impl<'a> Problem<'a> {
       grid[..N].copy_from_slice(&self.base.slots);
       let lower = self.shapes.random(rng);
       for (&id,&p) in lower_group_ids().iter().zip(&lower) { grid[p as usize]=id; }
+      // Exactly two of the seven ADJUST candidates are unused; anywhere
+      // else every available slot must be occupied.
+      let mut adjust=ADJUST_SLOTS;
+      rng.shuffle(&mut adjust);
+      let blanks=&adjust[..ADJUST_SLOTS.len()-ADJUST_SYMBOLS];
       let mut ok=true;
       for pair in &self.pairs {
-        let free:Vec<_>=pair.places.iter().filter(|pp| pp.iter().all(|&p| grid[p as usize]==EMPTY)).collect();
+        let free:Vec<_>=pair.places.iter().filter(|pp| pp.iter().all(|&p| grid[p as usize]==EMPTY && !blanks.contains(&p))).collect();
         if free.is_empty() {ok=false;break;}
         let place = free[rng.usize(..free.len())];
         for i in 0..2 { grid[place[i] as usize]=pair.ids[i]; }
@@ -302,11 +307,6 @@ impl<'a> Problem<'a> {
       let rare:Vec<u8>=(0..26).filter(|&i| self.rare & (1<<i)!=0).collect();
       if rr.len()<rare.len() {continue;}
       for (&p,id) in rr.iter().zip(rare) {grid[p as usize]=id;}
-      // Exactly two of the seven ADJUST candidates are unused; anywhere
-      // else every available slot must be occupied.
-      let mut adjust=ADJUST_SLOTS;
-      rng.shuffle(&mut adjust);
-      let blanks=&adjust[..ADJUST_SLOTS.len()-ADJUST_SYMBOLS];
       let mut free:Vec<_>=self.slots.iter().copied().filter(|p| !blanks.contains(p) && grid[*p as usize]==EMPTY).collect();
       let mut rest:Vec<_>=(FIRST_SYM..FIRST_DIGIT).filter(|&id| !self.paired[id as usize]).collect();
       if free.len()!=rest.len(){continue;}
@@ -680,18 +680,39 @@ mod tests{
       let loose = c.symbols.loose_pairs.iter().any(|s|
         s.chars().map(|ch| keycorpus::char_key(ch).unwrap()).eq(pair.ids));
       for &[a,b] in &pair.places {
-        assert!(layer(a) <= LOWER && layer(b) <= LOWER);
         if layer(a) != layer(b) {
+          assert!(layer(a) <= LOWER && layer(b) <= LOWER);
           assert!(loose);
           assert_eq!(phys(a), phys(b));
           assert!(pair.places.contains(&[b,a]));
           assert!(!FIXED_DIGITS.contains(&a) && !FIXED_DIGITS.contains(&b));
         }
       }
+      assert!(pair.places.contains(&[90,91]));
+      assert_eq!(pair.places.contains(&[91,90]), loose);
+      assert_eq!(pair.places.contains(&[90,110]), loose);
+      assert!(!pair.places.contains(&[90,111]));
       assert_eq!(pair.places.contains(&[30,60]), loose);
       assert!(!pair.places.contains(&[30,61]));
       assert!(!pair.places.contains(&[30,90]));
     }
+  }
+
+  #[test]
+  fn adjust_accepts_two_complete_pairs_and_one_single() {
+    let mut c = cfg();
+    c.symbols.loose_pairs.extend(["@#", "%*", "_=", ",."].map(String::from));
+    let english = crate::test_util::stats();
+    let rare = english.to_arrays().rare_mask(3);
+    let base = Layout::make_random_outer(rare, &[], 0);
+    let code = keycorpus::KeyCorpus::new().into_stats();
+    let g = Ngrams::new(&english, &code, 0.0, rare, 1.0, 1.0);
+    let t = Tables::new(&c);
+    let p = Problem::new(&base, &g, &t, &c).unwrap();
+    let st = p.initial(&mut fastrand::Rng::with_seed(42)).unwrap();
+    assert!(p.valid(&st));
+    assert_eq!(p.pairs.iter().filter(|pair|
+      pair.ids.iter().all(|&id| layer(st.loc[id as usize]) == ADJUST)).count(), 2);
   }
 
   #[test]
