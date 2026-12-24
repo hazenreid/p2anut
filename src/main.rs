@@ -140,7 +140,7 @@ fn saved_results(result_path: &Path, config: &Config, scoring: Option<&Scoring>)
   if !file.exists() { return Ok(Vec::new()); }
   let mut results = load_results(file.to_str().context("Invalid result file path")?)?;
   if let Some(s) = scoring {
-    results.retain(|l| l.base_ok(s.arrays.rare_mask(3)));
+    results.retain(|l| l.key_count() == 27);
     for l in &mut results { s.score(l); }
     layout::sort_layouts(&mut results);
   }
@@ -157,12 +157,11 @@ fn read_layout(file: &str) -> anyhow::Result<Layout> {
   Layout::parse(&fs::read_to_string(file).with_context(|| format!("reading {file}"))?).with_context(|| format!("parsing {file}"))
 }
 
-// Base score files must have the same 24 direct keys as the current corpus.
-fn layout_files(files: &[String], s: &Scoring, _config: &Config, _tag: &str) -> anyhow::Result<Vec<(String, Layout)>> {
-  let rare = s.arrays.rare_mask(3);
+// Base score files must have the full alphabet and space.
+fn layout_files(files: &[String], _s: &Scoring, _config: &Config, _tag: &str) -> anyhow::Result<Vec<(String, Layout)>> {
   files.iter().map(|f| {
     let l = read_layout(f)?;
-    anyhow::ensure!(l.base_ok(rare), "{f}: expected the current 24-key outer base (run optimize or use layers-score for a complete layout)");
+    anyhow::ensure!(l.key_count() == 27, "{f}: expected a 27-key base (run optimize or use layers-score for a complete layout)");
     Ok((f.clone(), l))
   }).collect()
 }
@@ -242,7 +241,7 @@ fn cmd_sensitivity(result_path: &Path, config: &Config, files: &[String]) -> any
     .map(|(i, l)| (format!("saved #{}", i + 1), l)).collect();
   cands.extend(layout_files(files, &s, config, "Sensitivity")?);
   anyhow::ensure!(!cands.is_empty(), "no layouts to check: run optimize first or pass layout files");
-  sensitivity::run(&s.arrays, config, cands, s.arrays.rare_mask(3));
+  sensitivity::run(&s.arrays, config, cands, 0);
   Ok(())
 }
 
@@ -253,21 +252,19 @@ fn run_optimize(result_path: &Path, config: &Config, english: &CorpusStats, rese
   if config.code_share > 0.0 {
     println!("[Corpus] Wikipedia English with {:.0}% Rust code (by letters) -> {}", config.code_share * 100.0, result_file.display());
   }
-  let rare_mask = s.arrays.rare_mask(3);
-  let letters: String = (0..26).filter(|&i| rare_mask >> i & 1 == 1).map(|i| s.arrays.keys[i]).collect();
-  println!("[Base] 24 outer keys; least frequent letters moved to one-shot layer: {letters}");
+  println!("[Base] a-z and space across all 30 keys");
   let result_file_str = result_file.to_str().context("Invalid result file path")?;
   let base_layouts = if !reset && result_file.exists() {
     let mut layouts = load_results(result_file_str)?;
     let before = layouts.len();
-    layouts.retain(|l| l.base_ok(rare_mask));
+    layouts.retain(|l| l.key_count() == 27);
     if layouts.len() < before {
       println!("[Results] skipped {} saved layouts with old or different base keys", before - layouts.len());
     }
     for l in &mut layouts { s.score(l); }
     layouts
   } else { vec![] };
-  let optimizer = Optimizer::new_outer(s.arrays.clone(), &s.precomp, &s.norm, config.elites, config.min_home_diff, config.sa.clone(), rare_mask);
+  let optimizer = Optimizer::new(s.arrays.clone(), &s.precomp, &s.norm, config.elites, config.min_home_diff, config.sa.clone(), 0);
   println!("[Optimize]");
   let layouts = optimizer.run(&base_layouts, result_file_str);
   let mut combined = base_layouts;
@@ -296,20 +293,7 @@ fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<(
 fn cmd_symbols(result_path: &Path, config: &Config, args: &[String]) -> anyhow::Result<()> {
   // 모르는 옵션은 그냥 넘기지 않음 (없앤 --flip을 주면 뒤집히지 않은 베이스로 돌게 되므로). --reset은 모든 명령이 받음
   if let Some(o) = args.iter().find(|a| a.starts_with("--") && *a != "--reset") { anyhow::bail!("unknown option {o} for symbols"); }
-  let target = args.iter().find(|a| !a.starts_with("--")).map_or("1", String::as_str);
-  let (base, label, what) = if let Ok(n) = target.parse::<usize>() {
-    let result_file = result_path.join(&config.result_file);
-    anyhow::ensure!(result_file.exists(), "{}, or pass a layout file", no_results(result_path, config));
-    let results = saved_results(result_path, config, None)?;
-    anyhow::ensure!((1..=results.len()).contains(&n), "there are {} saved results; pick 1..={}", results.len(), results.len());
-    (results[n - 1], n.to_string(), format!("saved result #{n} of {}", result_file.display()))
-  } else {
-    let stem = Path::new(target).file_stem().map_or_else(|| "layout".to_string(), |s| s.to_string_lossy().into_owned());
-    (read_layout(target)?, stem, target.to_string())
-  };
-  anyhow::ensure!(base.key_count() == 27, "legacy symbols requires a full 27-key base; use layers for a 24-key base");
-  println!("[Symbols] base: {what}");
-  symbols::optimize(result_path, config, &base, &label)
+  cmd_layers(result_path, config, args)
 }
 
 fn layer_code(dir: &Path, config: &Config) -> anyhow::Result<code::CodeCorpus> {
@@ -326,34 +310,19 @@ fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::R
   let english = load_corpus(&result_path.join(&config.corpus_file), MIN_LAYER_PARSER)?;
   let code = layer_code(result_path, config)?;
   let s = Scoring::new(&english, Some(&code.letters), config);
-  let rare = s.arrays.rare_mask(3);
-  if target == "all" {
-    let bases = saved_results(result_path, config, Some(&s))?;
-    return layers::compare_bases(result_path,config,&bases,&english,&code.symbols,rare);
-  }
-  let (mut base, label) = if let Ok(n) = target.parse::<usize>() {
+  let bases = if let Ok(n) = target.parse::<usize>() {
     let results = saved_results(result_path, config, Some(&s))?;
-    anyhow::ensure!((1..=results.len()).contains(&n), "no such 24-key result: run optimize first");
-    println!("[Layers] base #{n}");
-    (results[n-1], n.to_string())
+    anyhow::ensure!((1..=results.len()).contains(&n), "no such 27-key result: run optimize first");
+    vec![results[n-1]]
+  } else if target == "all" {
+    saved_results(result_path, config, Some(&s))?.into_iter().take(5).collect()
   } else {
-    let stem = Path::new(target).file_stem().map_or_else(|| "layout".into(), |s| s.to_string_lossy().into_owned());
-    (read_layout(target)?, stem)
+    let mut base = read_layout(target)?;
+    anyhow::ensure!(base.key_count() == 27, "expected a-z and space");
+    s.score(&mut base);
+    vec![base]
   };
-  // A legacy layout can be migrated without relearning its outer keys only when its
-  // inner letters are exactly the currently selected rare letters.
-  if base.key_count() == 27 {
-    for id in 0..26 {
-      if rare & (1 << id) != 0 {
-        let loc = base.pos[id];
-        if loc != layout::EMPTY && layout::is_center_slot(loc as usize) {
-          base.slots[loc as usize] = layout::EMPTY; base.pos[id] = layout::EMPTY;
-        }
-      }
-    }
-  }
-  anyhow::ensure!(base.base_ok(rare), "base does not match the current 24 outer keys; run optimize first");
-  layers::optimize(result_path, config, &base, &label, &english, &code.symbols)
+  layers::optimize(result_path, config, &bases, &english, &code.symbols)
 }
 
 fn cmd_layers_score(result_path: &Path, config: &Config, files: &[String]) -> anyhow::Result<()> {
@@ -400,7 +369,7 @@ fn main() -> anyhow::Result<()> {
     Some("layers") => cmd_layers(result_path, &config, &args[3..]),
     Some("layers-score") => cmd_layers_score(result_path, &config, &args[3..]),
     Some("symbols") => cmd_symbols(result_path, &config, &args[3..]),
-    Some("symbols-score") => symbols::score_files(result_path, &config, &args[3..]),
+    Some("symbols-score") => cmd_layers_score(result_path, &config, &args[3..]),
     _ => {
       eprintln!("Usage: {} <result_path> {USAGE}", args[0]);
       std::process::exit(1);
@@ -437,7 +406,7 @@ mod tests {
     // 결과 파일이 없으면 빈 목록
     assert!(super::saved_results(&dir, &config, Some(&s)).unwrap().is_empty());
     // 무작위 배열 5개와, 키 구성이 다른 배열 하나 (스페이스 키를 뺀 것)
-    let mut ls: Vec<Layout> = (0..5).map(|_| Layout::make_random_outer(s.arrays.rare_mask(3), &[], 0)).collect();
+    let mut ls: Vec<Layout> = (0..5).map(|_| Layout::make_random(&s.arrays.keys, &[], 0)).collect();
     let mut odd = ls[0];
     odd.slots[odd.pos[crate::SPACE_ID as usize] as usize] = layout::EMPTY;
     odd.pos[crate::SPACE_ID as usize] = layout::EMPTY;
@@ -502,4 +471,3 @@ mod tests {
     assert!((e - c).abs() > 1.0);
   }
 }
-

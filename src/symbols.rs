@@ -2,7 +2,7 @@
 //
 // 베이스 배열(저장된 결과나 배열 파일)은 고정하고, ASCII 기호 32개를 원샷 심볼 레이어 30칸과 베이스의 빈칸에 배치함.
 // 채점은 배열 최적화와 같은 점수 모델(노력값, SFB·스킵그램, 시저스·LSB, 롤·리다이렉트, [costs] 단위)에
-// 러스트 코드 코퍼스(analyze-code)의 n-gram을 씀. 비용은 코드의 글자 100개당이고 기호가 낀 n-gram만 셈
+// 혼합 코퍼스의 n-gram을 씀. 비용은 글자 100개당이고 기호가 낀 n-gram만 셈
 // (글자·공백끼리는 베이스가 고정이라 어느 배치에서나 같음).
 //
 // 원샷 레이어: 심볼 레이어 기호를 치기 전에 엄지로 레이어 키를 누름(탭). 심볼 레이어 기호가 이어지면(::, ();, ->)
@@ -11,24 +11,22 @@
 // 같은 손가락이면 스킵그램(sfs), 인접 손가락 두 줄 차이면 스킵 시저스만 셈 (롤·SFB·시저스 없음). 이어 치는 기호끼리와
 // 기호 다음 키는 엄지 없이 바로 이어지므로 보통 바이그램·트라이그램. 엄지가 새로 끼는 트라이그램은 롤·리다이렉트로
 // 치지 않음. 탭 한 번의 비용은 노력값 표에서 가장 작은 값 (× [costs] effort).
-// 베이스 빈칸의 기호는 탭이 없는 대신 노력값에 base_slot_extra를 더함 (탭 비용보다 크면 심볼 레이어가 모자랄 때만 씀).
+// 베이스 빈칸의 기호는 탭이 없는 대신 노력값에 base_slot_extra를 더함.
 //
 // 짝: pairs(순서 있음)는 같은 줄에만. 한 손 안이면 떨어져 있어도 되고 첫 글자가 왼쪽, 양손에 나뉘면 좌우 대칭(같은 손가락)에
 // 첫 글자가 왼손. loose_pairs(순서 없음)는 거기에 더해 한 손 같은 열(떨어져 있어도 됨)도 되고 어느 쪽이 먼저든.
-// 짝은 심볼 레이어 안에서만.
+// 각 레이어 안에서 배치하며 순서 없는 짝은 같은 물리 키에 나눠 둘 수도 있음.
 // 짝 맞춤 (외우기 쉽게): 순서 있는 짝과 없는 짝을 가리지 않고 모양이 같은 짝끼리 자리를 맞춤 (오른손은 거울 자리로 봄).
 // 한 손 가로 짝은 모두 같은 두 열 (양쪽으로 한 칸씩 넓은 짝은 같은 줄에서 그 짝을 감쌀 때만), 한 손 세로 짝은 모두 같은
 // 두 줄, 양손 대칭 짝은 모두 같은 열이거나 모두 같은 줄 (꺾인 모양은 바로 옆끼리 이어질 때만). 담금질은 어긴 쌍마다
 // GROUP_PENALTY를 더한 채 거쳐 갈 수 있고, 결과는 지키는 배치에서만 고름.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 use std::collections::HashMap;
-use std::path::Path;
-use anyhow::Context;
 use rayon::prelude::*;
 use crate::config::{Config, SymbolsConfig};
 use crate::corpus::CorpusStats;
 use crate::keycorpus::{self, FIRST_SYM, FIRST_DIGIT, NSYM, SPACE};
-// Legacy single-layer scoring deliberately excludes digits.
+// Symbol scoring deliberately excludes digits.
 const KEYS: usize = FIRST_DIGIT as usize;
 use crate::layout::{Layout, CHARS, COLS, EMPTY, ROWS};
 use crate::precomp::{finger, Precomp};
@@ -354,7 +352,22 @@ impl<'a> Problem<'a> {
       for p in list {
         let cs: Vec<char> = p.chars().collect();
         let idx = |c: char| keycorpus::sym_index(c).ok_or_else(|| anyhow::anyhow!("{c:?} is not an ASCII symbol"));
-        pairs.push(Pair { a: idx(cs[0])?, b: idx(cs[1])?, places: placements(ordered) });
+        let mut places = placements(ordered);
+        let raise_count = places.len();
+        // RAISE slots are indexed by physical position. BASE slots follow them.
+        for k in 0..raise_count {
+          let (a, b) = places[k];
+          if let (Some(i), Some(j)) = (free.iter().position(|&x| x == a), free.iter().position(|&x| x == b)) {
+            places.push(((N + i) as u8, (N + j) as u8));
+          }
+        }
+        if !ordered {
+          for (i, &pos) in free.iter().enumerate() {
+            let slot = (N + i) as u8;
+            places.extend([(slot, pos), (pos, slot)]);
+          }
+        }
+        pairs.push(Pair { a: idx(cs[0])?, b: idx(cs[1])?, places });
       }
     }
     let mut pair_of = vec![None; slots.len()];
@@ -542,16 +555,23 @@ impl<'a> Problem<'a> {
     self.pair_swap(st, p, q)
   }
 
-  // 짝 두 기호의 물리 위치 (칸 번호)
-  fn pair_pos(&self, st: &State, p: &Pair) -> (usize, usize) {
-    (self.slots[st.slot_of[p.a] as usize].pos as usize, self.slots[st.slot_of[p.b] as usize].pos as usize)
+  // Only RAISE can hold multiple complete pairs. BASE has three slots.
+  fn raise_pairs<'b>(&'b self, st: &'b State) -> impl Iterator<Item=(&'b Pair, (usize, usize))> + 'b {
+    self.pairs.iter().filter_map(move |p| {
+      let (a,b) = (st.slot_of[p.a] as usize, st.slot_of[p.b] as usize);
+      (a < N && b < N).then_some((p, (a,b)))
+    })
   }
 
   // 짝 맞춤 규칙을 어긴 쌍 수
   fn violations(&self, st: &State) -> usize {
     let mut places = [(0usize, 0usize); NSYM / 2];
-    for (place, p) in places.iter_mut().zip(&self.pairs) { *place = self.pair_pos(st, p); }
-    shape_violations(&places[..self.pairs.len()]).iter().sum()
+    let mut count = 0;
+    for (_, pos) in self.raise_pairs(st) {
+      places[count] = pos;
+      count += 1;
+    }
+    shape_violations(&places[..count]).iter().sum()
   }
 
   // 이동이 짝을 옮기는지 (안 옮기면 맞춤 규칙을 어긴 정도가 그대로)
@@ -732,10 +752,10 @@ impl<'a> Problem<'a> {
   pub fn to_text(&self, base: &Layout, st: &State) -> String {
     let g = self.grids(base, st);
     let row = |r: &[char; COLS]| format!(" {}   {}", r[..5].iter().map(char::to_string).collect::<Vec<_>>().join(" "), r[5..].iter().map(char::to_string).collect::<Vec<_>>().join(" "));
-    let mut out = String::from("symbol layer (one-shot)\n");
-    for r in &g[0] { out.push_str(&row(r)); out.push('\n'); }
-    out.push_str("base layer\n");
+    let mut out = String::from("BASE\n");
     for r in &g[1] { out.push_str(&row(r)); out.push('\n'); }
+    out.push_str("RAISE\n");
+    for r in &g[0] { out.push_str(&row(r)); out.push('\n'); }
     out
   }
 
@@ -759,10 +779,10 @@ impl<'a> Problem<'a> {
   pub fn broken_pairs(&self, st: &State) -> Vec<String> {
     let name = |p: &Pair| format!("{}{}", keycorpus::key_char(FIRST_SYM + p.a as u8), keycorpus::key_char(FIRST_SYM + p.b as u8));
     let mut out: Vec<String> = self.pairs.iter().filter(|p| !p.places.contains(&(st.slot_of[p.a], st.slot_of[p.b]))).map(name).collect();
-    let places: Vec<(usize, usize)> = self.pairs.iter().map(|p| self.pair_pos(st, p)).collect();
+    let (pairs, places): (Vec<_>, Vec<_>) = self.raise_pairs(st).unzip();
     for (g, &v) in shape_violations(&places).iter().enumerate() {
       if v == 0 { continue; }
-      let names: Vec<String> = self.pairs.iter().zip(&places)
+      let names: Vec<String> = pairs.iter().copied().zip(&places)
         .filter(|&(_, &(a, b))| pair_shape(a, b).is_some_and(|s| s.group() == g)).map(|(p, _)| name(p)).collect();
       out.push(format!("{} ({} pairs not lined up)", names.join(" "), ["one-hand row", "one-hand column", "mirrored"][g]));
     }
@@ -770,17 +790,18 @@ impl<'a> Problem<'a> {
   }
 }
 
-// 기호 배치 파일 읽기: 칸 10개짜리 줄만 행으로 봄 (나머지 줄은 제목 등으로 무시). 앞 3행은 심볼 레이어, 다음 3행은 베이스
+// 기호 배치 파일 읽기: 칸 10개짜리 줄만 행으로 봄 (나머지 줄은 제목 등으로 무시). BASE가 먼저이며 이전 심볼 우선 파일도 지원
 // (글자, ␣ = 스페이스, · = 빈칸, 기호 = 베이스 빈칸에 둔 기호). 돌려주는 것: 베이스 배열과 기호마다 (위치, 심볼 레이어인지)
 pub fn parse_text(text: &str) -> anyhow::Result<(Layout, [(u8, bool); NSYM])> {
   // 한 글자짜리 토큰만 칸으로 (여러 글자 토큰이 있는 줄은 제목으로 봄)
   let one_char = |t: &str| { let mut c = t.chars(); match (c.next(), c.next()) { (Some(ch), None) => Some(ch), _ => None } };
-  let rows: Vec<Vec<char>> = text.lines()
+  let mut rows: Vec<Vec<char>> = text.lines()
     .map(|l| l.split_whitespace().map(one_char).collect::<Vec<Option<char>>>())
     .filter(|r| r.len() == COLS && r.iter().all(Option::is_some))
     .map(|r| r.into_iter().flatten().collect())
     .collect();
-  anyhow::ensure!(rows.len() == 2 * ROWS, "expected {} rows of {COLS} keys (symbol layer, then base layer), found {}", 2 * ROWS, rows.len());
+  anyhow::ensure!(rows.len() == 2 * ROWS, "expected {} rows of {COLS} keys (BASE and RAISE), found {}", 2 * ROWS, rows.len());
+  if text.trim_start().lines().next().is_some_and(|l| l.trim() == "BASE") { rows.rotate_left(ROWS); }
   let mut placed: [Option<(u8, bool)>; NSYM] = [None; NSYM];
   let mut base_text = String::new();
   for (r, row) in rows.iter().enumerate() {
@@ -811,57 +832,6 @@ pub fn parse_text(text: &str) -> anyhow::Result<(Layout, [(u8, bool); NSYM])> {
   let base = Layout::parse(&base_text)?;
   anyhow::ensure!(base.key_count() == 27, "the base layer must hold a-z and ␣");
   Ok((base, placed.map(|p| p.expect("checked above"))))
-}
-
-// 심볼 레이어 최적화 (symbols 명령): base는 고른 베이스 배열(뒤집었으면 뒤집은 것), label은 결과 파일 이름에 붙임
-pub fn optimize(result_path: &Path, config: &Config, base: &Layout, label: &str) -> anyhow::Result<()> {
-  let g = code_ngrams(result_path, config)?;
-  let t = Tables::new(config);
-  let problem = Problem::new(&t, &g, base, &config.symbols)?;
-  let out = result_path.join(format!("symbols-{label}.txt"));
-  // 같은 베이스로 저장해 둔 결과가 있으면 첫 시작점으로 (이전보다 나빠지지 않게)
-  let seed = std::fs::read_to_string(&out).ok().and_then(|text| parse_text(&text).ok())
-    .filter(|(b, _)| b.slots == base.slots)
-    .and_then(|(_, placed)| problem.state_of(&placed).ok())
-    .filter(|st| problem.broken_pairs(st).is_empty());
-  if seed.is_some() { println!("[Symbols] also starting from {}", out.display()); }
-  let (_, st, stale, starts) = problem.search(config, config.symbols.steps, seed);
-  println!("[Symbols] {starts} starts, stale {stale}/{}", config.sa.stale_batches);
-  let broken = problem.broken_pairs(&st);
-  if !broken.is_empty() { println!("note: no start ended inside the pair rules; this layer breaks: {}", broken.join(" ")); }
-  let text = problem.to_text(base, &st);
-  print!("{text}");
-  problem.print_report(&st);
-  let tmp = out.with_extension("txt.tmp");
-  std::fs::write(&tmp, &text)?;
-  std::fs::rename(&tmp, &out)?;
-  println!("[Symbols] saved {} (edit it and check with `symbols-score`)", out.display());
-  Ok(())
-}
-
-// 기호 배치 파일들을 같은 기준으로 채점 (symbols-score 명령)
-pub fn score_files(result_path: &Path, config: &Config, files: &[String]) -> anyhow::Result<()> {
-  anyhow::ensure!(!files.is_empty(), "usage: <result_path> symbols-score <symbols_file>...");
-  let g = code_ngrams(result_path, config)?;
-  let t = Tables::new(config);
-  for f in files {
-    let (base, placed) = parse_text(&std::fs::read_to_string(f).with_context(|| format!("reading {f}"))?)
-      .with_context(|| format!("parsing {f}"))?;
-    let problem = Problem::new(&t, &g, &base, &config.symbols)?;
-    let st = problem.state_of(&placed)?;
-    println!("[{f}]");
-    print!("{}", problem.to_text(&base, &st));
-    let broken = problem.broken_pairs(&st);
-    if !broken.is_empty() { println!("note: pairs not placed by the pair rules: {}", broken.join(" ")); }
-    problem.print_report(&st);
-    println!();
-  }
-  Ok(())
-}
-
-// 심볼 레이어에 쓰는 코드 코퍼스의 n-gram (코드 코퍼스가 없거나 만들 때와 설정이 다르면 다시 만듦)
-fn code_ngrams(result_path: &Path, config: &Config) -> anyhow::Result<Ngrams> {
-  Ok(Ngrams::new(&crate::code::load_or_build(result_path, config)?.symbols, config.bigram_coverage, config.trigram_coverage))
 }
 
 #[cfg(test)]
@@ -1147,6 +1117,31 @@ mod tests {
     // 근처 탐색으로 더 좋아지지 않음
     let (again, _) = p.polish(st.clone(), &mut p.work());
     assert!((again - cost).abs() < 1e-9);
+  }
+
+  #[test]
+  fn pair_slots_respect_layers_and_order() {
+    let c = config();
+    let (t, g) = (Tables::new(&c), ngrams());
+    let base = Layout::parse("plou..qbdf\ncthe.x_snr\nwgjakzivmy").unwrap();
+    let p = Problem::new(&t, &g, &base, &c.symbols).unwrap();
+    for pair in &p.pairs {
+      let ordered = c.symbols.pairs.iter().any(|v| keycorpus::sym_index(v.chars().next().unwrap()) == Some(pair.a));
+      assert!(pair.places.contains(&(30,31)));
+      assert_eq!(pair.places.contains(&(31,30)), !ordered);
+      assert_eq!(pair.places.contains(&(30,32)), !ordered);
+      assert_eq!(pair.places.contains(&(4,30)), !ordered);
+      assert_eq!(pair.places.contains(&(30,4)), !ordered);
+      assert!(!pair.places.contains(&(30,5)));
+    }
+    let mut seen = [false; 2];
+    let mut rng = fastrand::Rng::with_seed(47);
+    for _ in 0..100 {
+      let st = p.random_state(&mut rng);
+      let n = st.slot_of[..NSYM].iter().filter(|&&i| i as usize >= N).count();
+      seen[n-2] = true;
+    }
+    assert_eq!(seen, [true, true]);
   }
 
   #[test]

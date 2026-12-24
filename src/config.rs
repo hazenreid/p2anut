@@ -267,10 +267,8 @@ impl CodeConfig {
 #[serde(default)]
 pub struct SymbolsConfig {
   // 베이스 빈칸에 둔 기호의 추가 노력값 (같은 자리 노력값에 더함). 원샷 탭 비용(노력값 표의 가장 작은 값)보다 크면
-  // 심볼 레이어가 모자랄 때만 씀
+  // RAISE를 우선하되 심볼별 빈도와 이동 비용에 따라 BASE에 2개 또는 3개를 배치
   pub base_slot_extra: f32,
-  // ADJUST 진입 비용: 일반 원샷 레이어 탭 비용의 배율 (두 엄지 동작, 통합 레이어만).
-  pub adjust_entry_multiplier: f32,
   // 순서 있는 짝: 같은 줄에만. 한 손 안이면 떨어져 있어도 되고 첫 글자가 왼쪽, 양손에 나뉘면 좌우 대칭(같은 손가락)에
   // 첫 글자가 왼손. 순서 있는 짝과 없는 짝은 가리지 않고 모양이 같은 짝끼리 맞춤: 한 손 가로 짝은 같은 두 열(한 칸씩 넓은
   // 짝은 같은 줄에서 감쌀 때만), 한 손 세로 짝은 같은 두 줄, 양손 대칭 짝은 같은 열이나 같은 줄(꺾이면 바로 옆끼리만)
@@ -292,7 +290,6 @@ impl Default for SymbolsConfig {
   fn default() -> Self {
     Self {
       base_slot_extra: 3.0,
-      adjust_entry_multiplier: 2.0,
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
       loose_pairs: ["'\"", ":;", "/\\", "+-", "!?", "|&", "$^"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
@@ -310,7 +307,6 @@ impl SymbolsConfig {
       anyhow::bail!("[symbols] code_corpus_file and code_crates moved to [code] as corpus_file and crates");
     }
     if self.base_slot_extra < 0.0 { anyhow::bail!("symbols.base_slot_extra must be non-negative"); }
-    if !self.adjust_entry_multiplier.is_finite() || self.adjust_entry_multiplier <= 1.0 { anyhow::bail!("symbols.adjust_entry_multiplier must be finite and > 1"); }
     if self.layer_max_starts == 0 { anyhow::bail!("symbols.layer_max_starts must be > 0"); }
     if self.steps == 0 { anyhow::bail!("symbols.steps must be > 0"); }
     let mut seen = String::new();
@@ -440,7 +436,7 @@ impl Config {
       anyhow::bail!("finger_penalty must be finite and non-negative, finger_limits must be in 0..=1");
     }
     if self.min_home_diff == 8 && self.elites > 3 {
-      anyhow::bail!("at most three disjoint eight-key home rows fit on a 24-key base");
+      anyhow::bail!("at most three disjoint eight-key home rows fit on a 27-key base");
     }
     if self.elites == 0 { anyhow::bail!("elites must be > 0"); }
     if !(1..=8).contains(&self.min_home_diff) { anyhow::bail!("min_home_diff must be in 1..=8"); }
@@ -701,7 +697,7 @@ wikipedia_download = true
     assert_eq!(format!("{:?}", file.symbols), format!("{:?}", SymbolsConfig::default()));
     assert_eq!(format!("{:?}", file.code), format!("{:?}", CodeConfig::default()));
     for bad in [r#"pairs = ["(("]"#, r#"pairs = ["()"]
-loose_pairs = ["(\""]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra = -1.0", "adjust_entry_multiplier = 1.0", r#"pairs = ["(1"]"#] {
+loose_pairs = ["(\""]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra = -1.0", r#"pairs = ["(1"]"#] {
       assert!(config(&format!("{url}[symbols]\n{bad}\n")).validate().is_err(), "{bad}");
     }
     for bad in ["crates = []", r#"crates = ["a/b"]"#, "corpus_file = \"\""] {
@@ -717,7 +713,7 @@ loose_pairs = ["(\""]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra =
     let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
     // config.toml은 코드를 25% 섞고, 결과 파일 이름에는 비율을 붙이지 않음
     let c = config(url);
-    assert_eq!((c.code_share, c.result_file.as_str()), (0.25, "result-outer.bin"));
+    assert_eq!((c.code_share, c.result_file.as_str()), (0.25, "result-base27.bin"));
     for bad in ["code_share = -0.1", "code_share = 1.5"] { assert!(config(&format!("{url}{bad}")).validate().is_err(), "{bad}"); }
     assert!(config(&format!("{url}code_share = 1.0")).validate().is_ok());
   }

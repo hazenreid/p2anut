@@ -98,32 +98,20 @@ pub struct Optimizer<'a> {
   sa_params: crate::config::SaParams,
   // center_rare로 고른 글자 비트마스크 (0 = 제약 없음). 제약이 있으면 가운데 두 열과 나머지 칸 사이에서는 글자를 옮기지 않음
   center_mask: u32,
-  outer_only: bool,
 }
 
 impl<'a> Optimizer<'a> {
   pub fn new(corpus_arrays: CorpusArrays, precomp: &'a Precomp, norm: &'a ScoreNorm, elites_len: usize, min_home_diff: u32, sa_params: crate::config::SaParams, center_mask: u32) -> Self {
-    Self { corpus_arrays, precomp, norm, elites_len, min_home_diff, sa_params, center_mask, outer_only: false }
-  }
-
-  pub fn new_outer(mut corpus_arrays: CorpusArrays, precomp: &'a Precomp, norm: &'a ScoreNorm, elites_len: usize, min_home_diff: u32, sa_params: crate::config::SaParams, rare_mask: u32) -> Self {
-    corpus_arrays.exclude_ngrams(rare_mask);
-    let mut o = Self::new(corpus_arrays, precomp, norm, elites_len, min_home_diff, sa_params, rare_mask);
-    o.outer_only = true;
-    o
+    Self { corpus_arrays, precomp, norm, elites_len, min_home_diff, sa_params, center_mask }
   }
 
   // 이동에 쓰는 칸들이 모두 같은 구역(센터/바깥)인지. 제약이 없으면 항상 true
   fn same_zone(&self, ps: &[usize]) -> bool {
-    if self.outer_only { return ps.iter().all(|&p| !is_center_slot(p)); }
     self.center_mask == 0 || ps.iter().all(|&p| is_center_slot(p) == is_center_slot(ps[0]))
   }
 
   fn random_position(&self) -> usize {
-    loop {
-      let p = fastrand::usize(..ROWS * COLS);
-      if !self.outer_only || !is_center_slot(p) { return p; }
-    }
+    fastrand::usize(..ROWS * COLS)
   }
 
   // 엘리트를 하나씩 찾음. 앞서 찾은 엘리트와 홈행이 min_home_diff 이상 다른 배열만. seeds: 저장된 이전 결과 (엘리트마다 첫 시작점으로 씀)
@@ -155,7 +143,7 @@ impl<'a> Optimizer<'a> {
   // 각 엘리트는 첫 유효 배치에서 기준을 세운다. 이전 결과는 첫 시작점으로 쓴다.
   fn find_one(&self, elite_idx: usize, total_elites: usize, excluded_homes: &[u32], seed: Option<Layout>, start: std::time::Instant) -> (Layout, BatchProgress<i64>) {
     let p = &self.sa_params;
-    let seed = seed.filter(|s| (if self.outer_only { s.base_ok(self.center_mask) } else { s.center_ok(self.center_mask) }) && is_home_distinct(home_row_keys(s), excluded_homes, self.min_home_diff));
+    let seed = seed.filter(|s| s.key_count() == 27 && s.center_ok(self.center_mask) && is_home_distinct(home_row_keys(s), excluded_homes, self.min_home_diff));
     let mut best: Option<Layout> = None;
     let mut progress = BatchProgress::default();
     loop {
@@ -716,7 +704,7 @@ impl<'a> Optimizer<'a> {
 
   fn make_scored_excl(&self, excluded_homes: &[u32]) -> Layout {
     loop {
-      let mut l = if self.outer_only { Layout::make_random_outer(self.center_mask, excluded_homes, self.min_home_diff) } else { Layout::make_random_centered(&self.corpus_arrays.keys, self.center_mask, excluded_homes, self.min_home_diff) };
+      let mut l = Layout::make_random_centered(&self.corpus_arrays.keys, self.center_mask, excluded_homes, self.min_home_diff);
       l.calc_scores(&self.corpus_arrays, self.precomp);
       l.calc_total_score(self.norm);
       if l.total > PENALTY_SCORE { return l; }
@@ -744,23 +732,20 @@ mod tests {
   }
 
   #[test]
-  fn outer_base_never_places_rare_letters_or_indexes_missing_keys() {
+  fn full_base_allows_inner_column_swaps() {
     let arrays = test_util::stats().to_arrays();
     let c = crate::config::load_config(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"))).unwrap();
-    let rare = arrays.rare_mask(3);
-    assert_eq!(rare.count_ones(), 3);
-    assert_eq!(rare & (1 << crate::SPACE_ID), 0);
     let (p,n) = crate::layout::scoring(&arrays, &c);
-    let o = Optimizer::new_outer(arrays.clone(), &p, &n, 1, 0, c.sa.clone(), rare);
-    assert!(!o.same_zone(&[4, 5]));
+    let o = Optimizer::new(arrays.clone(), &p, &n, 1, 0, c.sa.clone(), 0);
+    assert!(o.same_zone(&[0, 4, 5]));
     assert!(o.same_zone(&[0, 9]));
-    let mut l = Layout::make_random_outer(rare, &[], 0);
+    let mut l = Layout::make_random(&arrays.keys, &[], 0);
     l.calc_scores(&arrays, &p); l.calc_total_score(&n);
     let mut ws = SaWorkspace::new(&o.corpus_arrays);
     for &(a,b) in &PAIR_LIST {
       if o.same_zone(&[a,b]) {
         let next = o.swap2_delta(&l,a,b,&mut ws);
-        assert!(next.base_ok(rare));
+        assert_eq!(next.key_count(), 27);
         if next.total > PENALTY_SCORE { assert_matches_full_recompute(&next,&arrays,&p,&n); }
       }
     }
@@ -978,4 +963,3 @@ mod tests {
     assert_eq!(t.starts, 12);
   }
 }
-

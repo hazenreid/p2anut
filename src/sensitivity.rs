@@ -112,7 +112,7 @@ pub fn evaluate(arrays: &CorpusArrays, c: &Config, cands: &[Layout], base: usize
   let rival = totals.iter().enumerate().filter(|&(i, &t)| i != base && t > PENALTY_SCORE).map(|(_, &t)| t).max();
   let rival_lead = rival.map(|t| cost_per_100(totals[base]) - cost_per_100(t));
   let start = cands[base];
-  let o = if start.key_count() == 24 { Optimizer::new_outer(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask) } else { Optimizer::new(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask) };
+  let o = Optimizer::new(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask);
   let descended = o.descend(start);
   let moved = (0..arrays.keys.len()).filter(|&i| descended.pos[i] != start.pos[i]).map(|i| shown(arrays.keys[i])).collect();
   Outcome { winner, rival_lead, descended, moved, gain: cost_per_100(totals[base]) - cost_per_100(descended.total) }
@@ -462,4 +462,3 @@ mod tests {
     assert_eq!(kept.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a", "b"]);
   }
 }
-
