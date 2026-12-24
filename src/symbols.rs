@@ -13,10 +13,9 @@
 // 치지 않음. 탭 한 번의 비용은 노력값 표에서 가장 작은 값 (× [costs] effort).
 // 베이스 빈칸의 기호는 탭이 없는 대신 노력값에 base_slot_extra를 더함.
 //
-// 짝: pairs(순서 있음)는 같은 줄에만. 한 손 안이면 떨어져 있어도 되고 첫 글자가 왼쪽, 양손에 나뉘면 좌우 대칭(같은 손가락)에
-// 첫 글자가 왼손. 모든 짝은 같은 레이어에서 여는 기호가 왼쪽에 오도록 배치함.
+// 각 짝은 같은 레이어와 같은 행에서 한 손의 서로 다른 손가락으로 치며, 여는 기호가 왼쪽에 옴.
 // 한 손 가로 짝은 같은 두 열에 맞추고 양쪽으로 한 칸씩 넓은 짝은 같은 줄에서 감쌀 때만 허용함.
-// 양손 대칭 짝은 같은 열이나 같은 줄에 맞춤. 담금질은 어긴 쌍마다
+// 담금질은 어긴 쌍마다
 // GROUP_PENALTY를 더한 채 거쳐 갈 수 있고, 결과는 지키는 배치에서만 고름.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 use std::collections::HashMap;
@@ -224,98 +223,38 @@ impl Breakdown {
   pub fn total(&self) -> f64 { self.effort + self.taps + self.sfb + self.scissors - self.rolling }
 }
 
-// 짝을 놓을 수 있는 칸 (심볼 레이어 칸 번호 = 위치): 한 손 같은 줄(떨어져 있어도 됨)과 좌우 대칭(양손 같은 손가락·같은 줄).
+// Each hand has five columns, two of which share the index finger.
 fn placements() -> Vec<(u8, u8)> {
-  let at = |r: usize, c: usize| (r * COLS + c) as u8;
-  let left = |c: usize| c < COLS / 2;
-  let mut v: Vec<(u8, u8)> = Vec::new();
-  for r in 0..ROWS {
-    for c in 0..COLS {
-      for c2 in c + 1..COLS { if left(c) == left(c2) { v.push((at(r, c), at(r, c2))); } }
-    }
-    for c in 0..COLS / 2 { v.push((at(r, c), at(r, COLS - 1 - c))); }
-  }
-  v
-}
-
-// 짝 하나의 모양 (위치는 칸 번호 = 줄 × 10 + 열, 두 기호의 순서는 상관없음). 열은 왼손 기준 (오른손은 거울 자리로 바꿈)
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Shape {
-  // 한 손 가로: 손(0 왼손, 1 오른손), 줄, 두 열
-  Row { hand: usize, row: usize, cols: (usize, usize) },
-  // 양손 대칭: 줄, 열
-  Mirror { row: usize, col: usize },
-}
-
-impl Shape {
-  fn group(self) -> usize { match self { Shape::Row { .. } => 0, Shape::Mirror { .. } => 1 } }
-}
-
-// 짝 규칙에 맞지 않는 자리(대각선, 양손인데 대칭이 아님)는 None
-fn pair_shape(a: usize, b: usize) -> Option<Shape> {
-  let half = COLS / 2;
-  let left = |c: usize| if c < half { c } else { COLS - 1 - c };
-  let ((ra, ca), (rb, cb)) = ((a / COLS, a % COLS), (b / COLS, b % COLS));
-  if ra == rb && ca != cb && (ca < half) == (cb < half) {
-    let (x, y) = (left(ca), left(cb));
-    Some(Shape::Row { hand: usize::from(ca >= half), row: ra, cols: (x.min(y), x.max(y)) })
-  } else if ra == rb && ca + cb == COLS - 1 {
-    Some(Shape::Mirror { row: ra, col: ca.min(cb) })
-  } else {
-    None
-  }
-}
-
-// f가 같은 가장 많은 항목 수
-fn most<T, K: PartialEq>(ks: &[T], f: impl Fn(&T) -> K) -> usize {
-  ks.iter().map(|k| ks.iter().filter(|j| f(j) == f(k)).count()).max().unwrap_or(0)
-}
-
-// linked로 이어지는 가장 큰 덩어리의 항목 수 (이어진 두 항목의 덩어리 번호를 작은 쪽으로 맞추기를 바뀌지 않을 때까지)
-fn largest_group<T>(ks: &[T], linked: impl Fn(&T, &T) -> bool) -> usize {
-  let mut label: [usize; NSYM / 2] = std::array::from_fn(|i| i);
-  loop {
-    let mut changed = false;
-    for (i, a) in ks.iter().enumerate() {
-      for (j, b) in ks.iter().enumerate().skip(i + 1) {
-        if label[i] != label[j] && linked(a, b) {
-          let m = label[i].min(label[j]);
-          (label[i], label[j]) = (m, m);
-          changed = true;
+  let mut places = Vec::new();
+  for start in (0..N).step_by(COLS / 2) {
+    let end = start + COLS / 2;
+    for a in start..end {
+      for b in a + 1..end {
+        if finger(a) != finger(b) {
+          places.push((a as u8, b as u8));
         }
       }
     }
-    if !changed { break; }
   }
-  most(&label[..ks.len()], |l| *l)
+  places
 }
 
+type RowPair = (usize, usize, (usize, usize));
+
+// Normalize right-hand columns to the left-hand order for alignment only.
+fn row_pair(a: usize, b: usize) -> RowPair {
+  let (x, y) = (a % COLS, b % COLS);
+  if x < COLS / 2 {
+    (0, a / COLS, (x, y))
+  } else {
+    (1, a / COLS, (COLS - 1 - y, COLS - 1 - x))
+  }
+}
 // 한 손 가로 짝 (손, 줄, 두 열): 모두 같은 두 열. 양쪽으로 한 칸씩 넓은 짝은 같은 손·같은 줄에서 그 두 열의 짝을 감쌀 때만 됨
-fn row_violations(ks: &[(usize, usize, (usize, usize))]) -> usize {
+fn row_violations(ks: &[RowPair]) -> usize {
   let fits = |base: (usize, usize)| ks.iter().filter(|p| p.2 == base
     || (p.2.0 + 1 == base.0 && p.2.1 == base.1 + 1 && ks.iter().any(|q| q.2 == base && (q.0, q.1) == (p.0, p.1)))).count();
   ks.len() - ks.iter().map(|k| fits(k.2)).max().unwrap_or(0)
-}
-
-// 양손 대칭 짝 (줄, 열): 모두 같은 열이거나 모두 같은 줄 (떨어져 있어도 됨). 꺾인 모양은 바로 옆(같은 줄의 옆 열, 같은 열의
-// 옆 줄)끼리 이어서 한 덩어리일 때만 됨
-fn mirror_violations(ks: &[(usize, usize)]) -> usize {
-  let next = largest_group(ks, |a, b| (a.0 == b.0 && a.1.abs_diff(b.1) == 1) || (a.1 == b.1 && a.0.abs_diff(b.0) == 1));
-  ks.len() - next.max(most(ks, |k| k.0)).max(most(ks, |k| k.1))
-}
-
-fn shape_violations(places: &[(usize, usize)]) -> [usize; 2] {
-  let mut row_ks = [(0usize, 0usize, (0usize, 0usize)); NSYM / 2];
-  let mut mir_ks = [(0usize, 0usize); NSYM / 2];
-  let (mut nr, mut nm) = (0, 0);
-  for &(a, b) in places {
-    match pair_shape(a, b) {
-      Some(Shape::Row { hand, row, cols }) => { row_ks[nr] = (hand, row, cols); nr += 1; }
-      Some(Shape::Mirror { row, col }) => { mir_ks[nm] = (row, col); nm += 1; }
-      None => {}
-    }
-  }
-  [row_violations(&row_ks[..nr]), mirror_violations(&mir_ks[..nm])]
 }
 
 impl<'a> Problem<'a> {
@@ -539,13 +478,13 @@ impl<'a> Problem<'a> {
 
   // 짝 맞춤 규칙을 어긴 쌍 수
   fn violations(&self, st: &State) -> usize {
-    let mut places = [(0usize, 0usize); NSYM / 2];
+    let mut rows = [(0, 0, (0, 0)); NSYM / 2];
     let mut count = 0;
-    for (_, pos) in self.raise_pairs(st) {
-      places[count] = pos;
+    for (_, (a,b)) in self.raise_pairs(st) {
+      rows[count] = row_pair(a,b);
       count += 1;
     }
-    shape_violations(&places[..count]).iter().sum()
+    row_violations(&rows[..count])
   }
 
   // 이동이 짝을 옮기는지 (안 옮기면 맞춤 규칙을 어긴 정도가 그대로)
@@ -749,16 +688,13 @@ impl<'a> Problem<'a> {
     Ok(self.state_from(slot_of))
   }
 
-  // 짝 규칙을 지키는지 (파일에서 읽은 배치는 지키지 않아도 채점은 함). 짝 맞춤 규칙을 어기면 그 모양의 짝을 함께 알림
+  // Reject invalid positions before checking alignment of the remaining layout.
   pub fn broken_pairs(&self, st: &State) -> Vec<String> {
     let name = |p: &Pair| format!("{}{}", keycorpus::key_char(FIRST_SYM + p.a as u8), keycorpus::key_char(FIRST_SYM + p.b as u8));
     let mut out: Vec<String> = self.pairs.iter().filter(|p| !p.places.contains(&(st.slot_of[p.a], st.slot_of[p.b]))).map(name).collect();
-    let (pairs, places): (Vec<_>, Vec<_>) = self.raise_pairs(st).unzip();
-    for (g, &v) in shape_violations(&places).iter().enumerate() {
-      if v == 0 { continue; }
-      let names: Vec<String> = pairs.iter().copied().zip(&places)
-        .filter(|&(_, &(a, b))| pair_shape(a, b).is_some_and(|s| s.group() == g)).map(|(p, _)| name(p)).collect();
-      out.push(format!("{} ({} pairs not lined up)", names.join(" "), ["one-hand row", "mirrored"][g]));
+    if out.is_empty() && self.violations(st) > 0 {
+      let names: Vec<_> = self.raise_pairs(st).map(|(p, _)| name(p)).collect();
+      out.push(format!("{} (one-hand row pairs not lined up)", names.join(" ")));
     }
     out
   }
@@ -925,95 +861,30 @@ mod tests {
   }
 
   #[test]
-  fn ordered_pairs_stay_in_one_row() {
-    let at = |r: usize, c: usize| (r * COLS + c) as u8;
-    let rc = |p: u8| (p as usize / COLS, p as usize % COLS);
-    let same_row = |a: u8, b: u8| { let ((ra, ca), (rb, cb)) = (rc(a), rc(b)); ra == rb && ca != cb && (ca < COLS / 2) == (cb < COLS / 2) };
-    let mirror = |a: u8, b: u8| { let ((ra, ca), (rb, cb)) = (rc(a), rc(b)); ra == rb && ca + cb == COLS - 1 };
-    let distinct = |v: &[(u8, u8)]| { let mut s = v.to_vec(); s.sort_unstable(); s.dedup(); s.len() == v.len() };
-    // 순서 있는 짝: 한 손 같은 줄 (5칸에서 2칸: 10가지 × 2손 × 3줄) + 좌우 대칭 (5가지 × 3줄). 첫 글자가 왼쪽·왼손
-    let ordered = placements();
-    assert!(distinct(&ordered) && ordered.len() == 60 + 15);
-    for &(a, b) in &ordered { assert!((same_row(a, b) || mirror(a, b)) && rc(a).1 < rc(b).1, "{a} {b}"); }
-    // 떨어진 자리도 됨 (같은 줄 새끼-가운데 열). 양손 가운데 열끼리는 좌우 대칭
-    for p in [(at(0, 0), at(0, 4)), (at(2, 5), at(2, 9)), (at(1, 4), at(1, 5))] { assert!(ordered.contains(&p), "{p:?}"); }
-    // 위아래(같은 열)와 거꾸로(오른쪽·오른손이 먼저)는 안 됨
-    for p in [(at(0, 1), at(2, 1)), (at(1, 2), at(2, 2)), (at(0, 4), at(0, 0)), (at(1, 6), at(1, 3))] { assert!(!ordered.contains(&p), "{p:?}"); }
-    // 대각선이나 양손에 나뉜 대칭 아닌 자리는 어느 짝도 안 됨
-    for p in [(at(0, 1), at(1, 2)), (at(1, 3), at(1, 7)), (at(0, 3), at(2, 6))] { assert!(!ordered.contains(&p), "{p:?}"); }
+  fn only_same_hand_distinct_finger_pairs_are_allowed() {
+    let places = placements();
+    assert_eq!(places.len(), ROWS * 2 * 9);
+    for a in 0..N {
+      for b in 0..N {
+        let expected = a < b && a / COLS == b / COLS
+          && (a % COLS < COLS/2) == (b % COLS < COLS/2)
+          && finger(a) != finger(b);
+        assert_eq!(places.contains(&(a as u8, b as u8)), expected, "{a} {b}");
+      }
+    }
+    assert!(places.contains(&(0,4)) && places.contains(&(5,9)));
+    assert!(!places.contains(&(3,4)) && !places.contains(&(5,6)));
+    assert!(!places.contains(&(2,7)));
   }
-
-  // 예시 격자 (열 칸짜리 줄만, · = 다른 칸)에서 짝 두 기호의 칸 번호
-  fn grid_places(grid: &str, pairs: &[&str]) -> Vec<(usize, usize)> {
-    let rows: Vec<Vec<char>> = grid.lines().map(|l| l.split_whitespace().filter_map(|t| t.chars().next()).collect::<Vec<char>>())
-      .filter(|r| r.len() == COLS).collect();
-    let find = |ch: char| rows.iter().enumerate().find_map(|(r, row)| row.iter().position(|&c| c == ch).map(|c| r * COLS + c))
-      .unwrap_or_else(|| panic!("{ch:?} is not in the grid"));
-    pairs.iter().map(|p| { let cs: Vec<char> = p.chars().collect(); (find(cs[0]), find(cs[1])) }).collect()
-  }
-
-  // 예시 격자의 짝들이 모양마다 어긴 쌍 수 [가로, 세로, 대칭]
-  fn broken(grid: &str, pairs: &[&str]) -> [usize; 2] { shape_violations(&grid_places(grid, pairs)) }
 
   #[test]
-  fn pairs_line_up_by_shape() {
-    let at = |r: usize, c: usize| r * COLS + c;
-    assert_eq!(pair_shape(at(1, 1), at(1, 2)), Some(Shape::Row { hand: 0, row: 1, cols: (1, 2) }));
-    assert_eq!(pair_shape(at(2, 8), at(2, 7)), Some(Shape::Row { hand: 1, row: 2, cols: (1, 2) }));
-    assert_eq!(pair_shape(at(0, 2), at(0, 7)), Some(Shape::Mirror { row: 0, col: 2 }));
-    assert_eq!(pair_shape(at(2, 9), at(0, 9)), None);
-    assert_eq!(pair_shape(at(0, 1), at(1, 2)), None);
-    let none = [0, 0];
-    let row = |n: usize| [n, 0];
-    let mir = |n: usize| [0, n];
-    // 1. 한 손 가로 짝: 모두 같은 두 열 (줄과 손은 달라도 됨). 55.02 결과는 , . 와 \ / 가 괄호(약지·중지)와 열이 다름
-    let rows = ["()", "{}", "[]", "\\/", ",."];
-    assert_eq!(broken(r"
-      · · · · ·   \ · · / ·
-      · ( ) · ·   · . , · ·
-      · { } · ·   · · [ ] ·", &rows), row(2));
-    // 양쪽으로 한 칸씩 넓은 짝은 같은 줄에서 감쌀 때 됨 (\ / 가 , . 를, [ ] 가 ( ) 를)
-    assert_eq!(broken(r"
-      · · · · ·   · · · · ·
-      · ( ) · ·   · \ , . /
-      · { } · ·   · · [ ] ·", &rows), none);
-    assert_eq!(broken("[ ( ) ] ·   · · · · ·", &["()", "[]"]), none);
-    // 감쌀 짝 없이 다른 줄에 따로 있으면 안 됨
-    assert_eq!(broken(r"
-      · · · · ·   · \ · · /
-      · ( ) · ·   · · , . ·
-      · { } · ·   · · [ ] ·", &rows), row(1));
-    // 열이 한 칸 어긋남. 같은 줄이어도 열이 다르면 안 됨
-    assert_eq!(broken("
-      · ( ) · ·   · . , · ·
-      · { } · ·   · · [ ] ·", &["()", "{}", "[]", ",."]), row(1));
-    assert_eq!(broken("· ( ) , .   · · · · ·", &["()", ",."]), row(1));
-    // 2. 양손 대칭 짝
-    assert_eq!(broken("
-      · · < · ·   · · > · ·
-      · · · · ·   · · · · ·
-      · · · ; ·   · : · · ·", &["<>", ":;"]), mir(1));
-    assert_eq!(broken("
-      · · < · ·   · · > · ·
-      · · · · ·   · · · · ·
-      · · ; · ·   · · : · ·", &["<>", ":;"]), none);
-    assert_eq!(broken("· · < ; ·   · : > · ·", &["<>", ":;"]), none);
-    // 꺾인 모양은 바로 옆끼리 이어질 때만 (ㄱ자는 됨. 떨어져서 이어지거나 끊어지면 안 됨)
-    let three = ["<>", ":;", "'\""];
-    assert_eq!(broken("
-      · · < ; ·   · : > · ·
-      · · ' · ·   · · \" · ·", &three), none);
-    assert_eq!(broken("
-      < · · ; ·   · : · · >
-      · · · ' ·   · \" · · ·", &three), mir(1));
-    assert_eq!(broken("
-      · · < ; ·   · : > · ·
-      · ' · · ·   · · · \" ·", &three), mir(1));
-    // 1·3줄로 떨어진 두 덩어리를 같은 열로 잇는 것도 꺾인 모양이라 안 됨 (덤 있음 56.04 결과의 대칭 짝)
-    assert_eq!(broken(r"
-      · [ < · ·   · · > ] ·
-      · · · · ·   · · · · ·
-      · { / ; ·   · : \ } ·", &["[]", "<>", "{}", "/\\", ":;"]), mir(2));
+  fn pairs_align_across_hands_and_may_nest_in_one_row() {
+    let left = row_pair(1,2);
+    let right = row_pair(17,18);
+    assert_eq!(row_violations(&[left, right]), 0);
+    assert_eq!(row_violations(&[left, right, row_pair(26,27)]), 1);
+    assert_eq!(row_violations(&[left, right, row_pair(16,19)]), 0);
+    assert_eq!(row_violations(&[left, right, row_pair(26,29)]), 1);
   }
 
   #[test]
@@ -1024,7 +895,7 @@ mod tests {
     let p = Problem::new(&t, &g, &base, &c.symbols).unwrap();
     // 대괄호만 다른 열에 둠.
     let text = r#"
- ? - < ' @   \ = > / *
+ ? < > ' @   \ = - / *
  ! ( ) " +   ` . , _ |
  # { } ; %   $ [ ] : &
  p l o u ^   q b d f k
@@ -1036,7 +907,7 @@ mod tests {
     assert_eq!(p.violations(&st), 1);
     // 저장된 결과가 이러면 다음 symbols의 출발점으로 쓰지 않음
     assert_eq!(p.broken_pairs(&st), vec![
-      "() [] {} (one-hand row pairs not lined up)".to_string(),
+      "() [] {} <> (one-hand row pairs not lined up)".to_string(),
     ]);
   }
 
@@ -1074,7 +945,7 @@ mod tests {
   fn pair_slots_respect_layers_and_order() {
     let c = config();
     let (t, g) = (Tables::new(&c), ngrams());
-    let base = Layout::parse("plou..qbdf\ncthe.x_snr\nwgjakzivmy").unwrap();
+    let base = Layout::parse("pl..ouqbdf\ncthe.x_snr\nwgjakzivmy").unwrap();
     let p = Problem::new(&t, &g, &base, &c.symbols).unwrap();
     assert_eq!(p.pairs.len(), 4);
     assert_eq!(p.pair_of[..NSYM].iter().filter(|x| x.is_none()).count(), 24);
