@@ -1092,7 +1092,9 @@ mod tests {
 
   #[test]
   fn pairs_not_lined_up_are_reported() {
-    let c = config();
+    let mut c = config();
+    // This saved layout predates the four additional loose pairs.
+    c.symbols.loose_pairs = ["'\"", ":;", "/\\"].map(String::from).to_vec();
     let (t, g) = (Tables::new(&c), ngrams());
     let base = Layout::parse(BASE).unwrap();
     let p = Problem::new(&t, &g, &base, &c.symbols).unwrap();
@@ -1167,4 +1169,3 @@ mod tests {
     assert!(parse_text(&lines[..4].join("\n")).is_err());
   }
 }
-

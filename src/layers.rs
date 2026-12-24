@@ -229,6 +229,15 @@ impl<'a> Problem<'a> {
             if p.iter().all(|loc| slots.contains(loc) && !FIXED_DIGITS.contains(loc)) { places.push(p); }
           }
         }
+        if !ordered {
+          for &lower in &slots {
+            if layer(lower) != LOWER || FIXED_DIGITS.contains(&lower) { continue; }
+            let raise = (RAISE*N + phys(lower)) as u8;
+            if slots.contains(&raise) {
+              places.extend([[raise, lower], [lower, raise]]);
+            }
+          }
+        }
         anyhow::ensure!(!places.is_empty(), "no legal placement for {pair}");
         pairs.push(Pair {ids,places});
       }
@@ -268,7 +277,7 @@ impl<'a> Problem<'a> {
     [RAISE, LOWER].into_iter().map(|l| {
       let p: Vec<(usize,usize)> = self.pairs.iter().filter_map(|p| {
         let [a,b] = p.ids.map(|id| st.loc[id as usize]);
-        (layer(a)==l).then_some((phys(a),phys(b)))
+        (layer(a)==l && layer(b)==l).then_some((phys(a),phys(b)))
       }).collect();
       symbols::shape_violations(&p).into_iter().sum::<usize>()
     }).sum()
@@ -656,6 +665,35 @@ pub fn score_files(config:&Config,files:&[String],english:&CorpusStats,code:&Cor
 mod tests{
   use super::*;
   fn cfg()->Config{crate::config::load_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/config.toml"))).unwrap()}
+  #[test]
+  fn only_loose_pairs_can_share_a_key_across_layers() {
+    let c = cfg();
+    let english = crate::test_util::stats();
+    let rare = english.to_arrays().rare_mask(3);
+    let base = Layout::make_random_outer(rare, &[], 0);
+    let code = keycorpus::KeyCorpus::new().into_stats();
+    let g = Ngrams::new(&english, &code, 0.0, rare, 1.0, 1.0);
+    let t = Tables::new(&c);
+    let p = Problem::new(&base, &g, &t, &c).unwrap();
+    assert_eq!(c.symbols.loose_pairs, ["'\"", ":;", "/\\", "+-", "!?", "|&", "$^"]);
+    for pair in &p.pairs {
+      let loose = c.symbols.loose_pairs.iter().any(|s|
+        s.chars().map(|ch| keycorpus::char_key(ch).unwrap()).eq(pair.ids));
+      for &[a,b] in &pair.places {
+        assert!(layer(a) <= LOWER && layer(b) <= LOWER);
+        if layer(a) != layer(b) {
+          assert!(loose);
+          assert_eq!(phys(a), phys(b));
+          assert!(pair.places.contains(&[b,a]));
+          assert!(!FIXED_DIGITS.contains(&a) && !FIXED_DIGITS.contains(&b));
+        }
+      }
+      assert_eq!(pair.places.contains(&[30,60]), loose);
+      assert!(!pair.places.contains(&[30,61]));
+      assert!(!pair.places.contains(&[30,90]));
+    }
+  }
+
   #[test]
   fn digits_are_fixed_and_only_control_row_moves() {
     let shapes=number_shapes();

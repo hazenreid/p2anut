@@ -294,7 +294,7 @@ impl Default for SymbolsConfig {
       base_slot_extra: 3.0,
       adjust_entry_multiplier: 2.0,
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
-      loose_pairs: ["'\"", ":;", "/\\"].iter().map(|s| (*s).to_string()).collect(),
+      loose_pairs: ["'\"", ":;", "/\\", "+-", "!?", "|&", "$^"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
       layer_max_starts: 400,
       old_corpus_file: None,
@@ -737,4 +737,3 @@ loose_pairs = ["(\""]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra =
     c.validate().unwrap();
   }
 }
-
