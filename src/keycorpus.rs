@@ -20,7 +20,8 @@ pub const KEYS: usize = FIRST_DIGIT as usize + 10;
 pub const CODE_MAGIC: &[u8] = b"P2ANUT-CODE\0";
 // 2: 크레이트마다 본체 코드를 모두 읽고 같은 무게로 더함
 // 3: 기호의 같은 키 연속(::)도 빅그램으로 셈
-pub const CODE_VERSION: u32 = 6; // 네 키가 이어지는 리다이렉트 문맥 포함
+pub const CODE_VERSION: u32 = 7; // 왕복 롤이 포함된 네 키 문맥도 저장
+pub const MIN_CODE_VERSION: u32 = 6;
 
 // 기호의 번호 (0..32)
 pub fn sym_index(ch: char) -> Option<usize> { SYMBOLS.find(ch).filter(|_| ch.is_ascii()) }
@@ -222,4 +223,3 @@ mod tests {
     assert_eq!((s.letters[&'('], s.bigrams[&('(', 'y')], s.trigrams[&('t', '\'', 's')]), (1, 1, 1));
   }
 }
-

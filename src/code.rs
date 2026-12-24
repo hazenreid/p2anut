@@ -299,7 +299,7 @@ impl BuildInfo {
     let sorted = |v: &[String]| { let mut v = v.to_vec(); v.sort(); v };
     match info {
       None => Some("its crate list is unknown"),
-      Some(i) if i.version != keycorpus::CODE_VERSION => Some("it was built with older rules"),
+      Some(i) if !(keycorpus::MIN_CODE_VERSION..=keycorpus::CODE_VERSION).contains(&i.version) => Some("it was built with older rules"),
       Some(i) if sorted(&i.requested) != sorted(crates) => Some("the [code] crates changed"),
       Some(_) => None,
     }
@@ -438,9 +438,13 @@ pub fn load_or_build(result_path: &Path, config: &Config) -> anyhow::Result<Code
   let stale = if path.exists() && letters_path(&path).exists() { BuildInfo::stale_reason(info.as_ref(), &config.code.crates) } else { Some("it does not exist") };
   match stale {
     None => {
+      let version = info.as_ref().context("missing code corpus version")?.version;
+      if version == 6 {
+        println!("[Code Corpus] estimating return overlaps from trigrams. Run analyze-code for observed counts.");
+      }
       let load = |p: &Path| -> anyhow::Result<CorpusStats> {
         let (stats, v) = CorpusStats::load_with(p.to_str().context("Invalid corpus path")?, keycorpus::CODE_MAGIC)?;
-        anyhow::ensure!(v == keycorpus::CODE_VERSION, "{} has rules v{v} but its crate list says v{}; run analyze-code", p.display(), keycorpus::CODE_VERSION);
+        anyhow::ensure!(v == version, "{} has rules v{v} but its crate list says v{}; run analyze-code", p.display(), version);
         Ok(stats)
       };
       let code = CodeCorpus { symbols: load(&path)?, letters: load(&letters_path(&path))? };
@@ -555,7 +559,9 @@ mod tests {
     assert_eq!(BuildInfo::stale_reason(Some(&loaded), &list(&["a", "b"])), None);
     assert_eq!(BuildInfo::stale_reason(Some(&loaded), &list(&["a"])), Some("the [code] crates changed"));
     assert_eq!(BuildInfo::stale_reason(None, &list(&["a", "b"])), Some("its crate list is unknown"));
-    let old = BuildInfo { version: keycorpus::CODE_VERSION - 1, ..loaded };
+    let compatible = BuildInfo { version: 6, ..loaded };
+    assert_eq!(BuildInfo::stale_reason(Some(&compatible), &list(&["a", "b"])), None);
+    let old = BuildInfo { version: keycorpus::MIN_CODE_VERSION - 1, ..compatible };
     assert_eq!(BuildInfo::stale_reason(Some(&old), &list(&["a", "b"])), Some("it was built with older rules"));
     std::fs::remove_dir_all(&dir).unwrap();
   }

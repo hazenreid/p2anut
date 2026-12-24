@@ -48,8 +48,8 @@ fn load_corpus(corpus_path: &Path, min_parser: u32) -> anyhow::Result<CorpusStat
     anyhow::bail!("{} was built with parser v{parser_version}, which does not count spaces the way scoring needs (v{min_parser}+); rebuild it with `analyze --reset`",
       corpus_path.display());
   }
-  if stats.contexts.is_none() {
-    println!("[Corpus] estimating redirect overlaps from trigrams; analyze --reset collects exact four-key counts");
+  if stats.contexts.is_none() || parser_version < 9 {
+    println!("[Corpus] estimating missing roll overlaps from trigrams; analyze --reset collects exact four-key counts");
   }
   if parser_version != dump::PARSER_VERSION {
     println!("[Load Corpus] warning: built with parser v{parser_version}, current is v{}; rebuild with `analyze --reset` for the current rules", dump::PARSER_VERSION);
@@ -387,11 +387,13 @@ mod tests {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("corpus.bin");
     let stats = crate::test_util::stats();
-    stats.save(path.to_str().unwrap(), super::MIN_SCORING_PARSER - 1).unwrap();
+    let mut old = stats.clone();
+    old.contexts = None;
+    old.save(path.to_str().unwrap(), super::MIN_SCORING_PARSER - 1).unwrap();
     let err = super::load_corpus(&path, super::MIN_SCORING_PARSER).unwrap_err().to_string();
     assert!(err.contains("does not count spaces") && err.contains("analyze --reset"), "{err}");
     // 통계만 볼 때(analyze)는 읽힘
-    assert_eq!(super::load_corpus(&path, 0).unwrap(), stats);
+    assert_eq!(super::load_corpus(&path, 0).unwrap(), old);
     stats.save(path.to_str().unwrap(), crate::dump::PARSER_VERSION).unwrap();
     assert_eq!(super::load_corpus(&path, super::MIN_SCORING_PARSER).unwrap(), stats);
     std::fs::remove_dir_all(&dir).unwrap();

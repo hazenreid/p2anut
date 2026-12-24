@@ -46,11 +46,13 @@ pub struct BigramEntry {
 #[derive(Clone, Copy, Default)]
 pub struct TrigramEntry {
   pub sfs_base: f32,
-  // 세 글자 롤의 추가 보너스(양수), 또는 리다이렉트(음수: 안의 두 쌍의 롤 보너스를 되돌리고 리다이렉트 비용을 뺀 값).
+  // 세 글자 롤의 추가 보너스(양수), 왕복의 보너스 조정 또는 리다이렉트(음수).
   // 바이그램 rolling_base와 같은 단위 (비용 단위, 검지 홈 키 한 번 = 1)
   pub roll_base: f32,
   pub redirect_cost: f32,
-  // 스킵 시저스: 1·3번 키가 같은 손 인접 손가락, 두 줄 차이 (scissors 항목에 더함)
+  // 인접한 두 창이 공유하는 롤을 취소한 비율. 왕복은 일부, 리다이렉트는 전부.
+  pub cancelled: f32,
+  // 스킵 풀 시저스, 반대 손을 사이에 둔 하프 시저스 및 가운데 열 뻗기
   pub skip_scissors_base: f32,
 }
 
@@ -116,6 +118,15 @@ impl Precomp {
     // 손가락 간격 배율 (붙은 손가락 = 1, 하나 건너뛸 때마다 gap배)
     let gap_mult = |fa: u8, fb: u8| { let g = fa.abs_diff(fb); if g > 1 { weights.gap.powf(f32::from(g - 1)) } else { 1.0 } };
     // 롤 모양 (방향 × 간격 × 행 이동 / 노력값 합). 대표 안쪽 롤이 costs.inroll이 되도록 배율을 맞춤
+    let pair_weight = |a: u8, b: u8| match ((a.min(b)-1)%4, (a.max(b)-1)%4) {
+      (0,1) => weights.roll_index_middle,
+      (0,2) => weights.roll_index_ring,
+      (0,3) => weights.roll_index_pinky,
+      (1,2) => weights.roll_middle_ring,
+      (1,3) => weights.roll_middle_pinky,
+      (2,3) => weights.roll_ring_pinky,
+      _ => unreachable!("rolls use distinct fingers on one hand"),
+    };
     let raw_roll = |p1: usize, p2: usize| {
       let (r1, f1, e1, _, _) = pos_info[p1]; let (r2, f2, e2, _, _) = pos_info[p2];
       (if f1 > f2 { 1.0f32 } else { weights.outroll }) * gap_mult(f1, f2) * weights.roll_row().powf(r1.abs_diff(r2) as f32) / (e1 + e2)
@@ -195,7 +206,7 @@ impl Precomp {
             // 나쁜 방향 하프 시저스: 풀 시저스처럼 롤이 아닌 시저스로 분류
             entry.scissors_base = weights.half_scissors * effort_sum * (1.0 + weights.row * row_dist as f32);
           } else if row_dist < 2 {
-            entry.rolling_base = roll_scale * raw_roll(p1, p2);
+            entry.rolling_base = roll_scale * raw_roll(p1, p2) * pair_weight(f1, f2);
           }
         }
       }
@@ -211,7 +222,21 @@ impl Precomp {
           let (r3, f3, e3, ic3, il3) = pos_info[p3];
           let entry = &mut trigrams[p1 * N * N + p2 * N + p3];
           entry.skip_scissors_base = skip_scissors_of(p1, p3);
+          // 반대 손이 끼는 경우에만 직접 비용의 일부 적용. 엄지 탭과 같은 손은 제외.
+          if il1 == il3 && il1 != il2 && f1 != f3 {
+            let direct = bigrams[p1 * N + p3].scissors_base;
+            if ic1 || ic3 {
+              entry.skip_scissors_base = weights.skip_lateral * direct;
+            } else if is_bad_half_scissor(f1, r1, f3, r3) {
+              entry.skip_scissors_base = weights.skip_half_scissors * direct;
+            }
+          }
           if f1 == f3 && f1 != f2 {
+            if p1 == p3 && il1 == il2 {
+              let bonus = bigrams[p1 * N + p2].rolling_base + bigrams[p2 * N + p3].rolling_base;
+              entry.cancelled = 1.0 - weights.return_roll;
+              entry.roll_base = -entry.cancelled * bonus;
+            }
             entry.sfs_base = sfs_of(p1, p3);
           } else if il1 == il2 && il2 == il3 {
             let is_center = ic1 || ic2 || ic3;
@@ -224,12 +249,14 @@ impl Precomp {
                 // 세 글자 롤: 두 쌍의 롤 보너스에 더해 주는 추가 보너스 (안쪽 1, 바깥쪽 outroll배)
                 let dir = if f1 > f2 { 1.0 } else { weights.outroll };
                 let m = gap_mult(f1, f2) * gap_mult(f2, f3) * weights.roll_row().powf((row_delta1 + row_delta2) as f32);
-                entry.roll_base = roll_scale * dir * m / (e1 + e2 + e3);
+                entry.roll_base = roll_scale * dir * m / (e1 + e2 + e3)
+                  * pair_weight(f1, f2) * pair_weight(f2, f3);
               } else {
                 // 리다이렉트: 하나의 사건으로 침. 안의 두 쌍(둘 다 롤로 분류됨)의 보너스를 되돌리고 리다이렉트 비용을 뺌
                 let bad = ![f1, f2, f3].iter().any(|&f| f == 1 || f == 5);
                 let cost = costs.redirect * (if bad { weights.bad_redirect } else { 1.0 }) * redirect_shape(p1, p2, p3) / ref_redirect;
                 let pair_bonus = bigrams[p1 * N + p2].rolling_base + bigrams[p2 * N + p3].rolling_base;
+                entry.cancelled = 1.0;
                 entry.redirect_cost = cost;
                 entry.roll_base = -pair_bonus - cost;
               }
@@ -264,7 +291,7 @@ impl Precomp {
     if ab && bc {
       let t = self.trigram(a, b, c).roll_base;
       if t > 0.0 { if finger(a) > finger(b) { Window::Roll3In } else { Window::Roll3Out } }
-      else if t < 0.0 {
+      else if t < 0.0 && a != c {
         if [a, b, c].iter().any(|&p| matches!(finger(p), 1 | 5)) { Window::Redirect } else { Window::BadRedirect }
       } else { Window::SameHandOther }
     } else if ab { pair(a, b) } else if bc { pair(b, c) } else { Window::Alternate }
@@ -393,6 +420,8 @@ mod tests {
   #[test]
   fn cross_space_values_match_the_trigram_formulas() {
     let mut w = crate::test_util::weights();
+    w.skip_half_scissors = 0.0;
+    w.skip_lateral = 0.0;
     w.sfs = 0.5;
     w.sfs_same_key = Some(0.0);
     let pc = Precomp::new(&[1; crate::layout::CHARS], &w, &Costs::default(), &EffortGrid::default(), 0.45);
@@ -433,6 +462,38 @@ mod tests {
     // SFB(검지 홈 → 검지 윗줄)가 낀 창은 롤이 아님
     assert_eq!(pc.window(index, 3, right), Window::SameHandOther);
     assert_eq!(pc.window(middle, index, 3), Window::SameHandOther);
+  }
+
+  #[test]
+  fn return_and_finger_weights_apply_on_both_hands() {
+    let mut w = crate::test_util::weights();
+    w.roll_index_middle = 0.8;
+    w.roll_middle_ring = 0.9;
+    let costs = Costs { inroll: 3.0, ..Costs::default() };
+    let pc = Precomp::new(&[1; crate::layout::CHARS], &w, &costs, &EffortGrid::default(), 0.45);
+    for (r,m,i) in [(11,12,13), (18,17,16)] {
+      assert!((pc.bigram(m,i).rolling_base - 2.4).abs() < 1e-5);
+      assert!((pc.trigram(r,m,i).roll_base - 6.0/3.1*0.9*0.8).abs() < 1e-5);
+      assert!((whole3(&pc,m,i,m) - 5.1*0.8*0.65).abs() < 1e-5);
+      assert_eq!(pc.window(m,i,m), Window::SameHandOther);
+      assert_eq!(pc.trigram(m,i,m).redirect_cost, 0.0);
+    }
+  }
+
+  #[test]
+  fn skip_stretches_require_an_opposite_hand_key() {
+    let w = crate::test_util::weights();
+    let pc = Precomp::new(&[1; crate::layout::CHARS], &w, &Costs::default(), &EffortGrid::default(), 0.45);
+    for (a,b,c,k) in [(12,7,3,0.25), (15,12,17,0.20), (5,11,17,0.20)] {
+      let direct = pc.bigram(a,c).scissors_base;
+      assert!(direct > 0.0);
+      assert_eq!(pc.trigram(a,b,c).skip_scissors_base, direct*k);
+      assert_eq!(pc.trigram(c,b,a).skip_scissors_base, direct*k);
+      assert_eq!(pc.cross(a,c).skip_scissors_base, 0.0);
+    }
+    for (a,b,c) in [(12,11,3), (15,18,17), (15,12,16), (2,17,13)] {
+      assert_eq!(pc.trigram(a,b,c).skip_scissors_base, 0.0);
+    }
   }
 
   #[test]
@@ -489,9 +550,9 @@ mod tests {
     let sk_good = on.trigram(2, COLS + 7, 2 * COLS + 3).skip_scissors_base;
     assert!((sk_bad - w.skip_scissors * bad).abs() < 1e-5);
     assert!((sk_good - w.skip_scissors * good).abs() < 1e-5);
-    // 인접하지 않거나 한 줄 차이면 스킵 시저스 아님
+    // 인접하지 않으면 제외. 나쁜 방향 한 줄 차이는 직접 비용의 일부 적용
     assert_eq!(on.trigram(2 * COLS + 1, COLS + 7, 3).skip_scissors_base, 0.0);
-    assert_eq!(on.trigram(COLS + 2, COLS + 7, 3).skip_scissors_base, 0.0);
+    assert_eq!(on.trigram(COLS + 2, COLS + 7, 3).skip_scissors_base, w.skip_half_scissors * on.bigram(COLS + 2, 3).scissors_base);
     // 중지 윗줄(0,2) → 검지 홈(1,3): 편한 방향, 롤 보상 유지
     assert_eq!(on.bigram(2, COLS + 3).scissors_base, 0.0);
     assert!(on.bigram(2, COLS + 3).rolling_base > 0.0);

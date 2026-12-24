@@ -81,6 +81,18 @@ half_scissors = 1.0
 full_scissors_good = 0.5
 # 스킵 풀 시저스(1·3번 키가 인접 손가락 두 줄 차이, 가운데 아무 키) 페널티 배율. 방향 구분은 풀 시저스와 같음. 0 = 끔
 skip_scissors = 0.5
+# 같은 손 ABA 왕복에서 유지할 롤 보너스 비율 (1이면 조정 없음)
+return_roll = 0.65
+# 반대 손 한 타를 사이에 둔 불편한 하프 시저스와 가운데 열 뻗기 (직접 비용 대비)
+skip_half_scissors = 0.25
+skip_lateral = 0.20
+# 양손 공통 손가락 조합 배율. 3키 롤의 추가 보너스에는 두 배율을 곱함
+roll_index_middle = 1.00
+roll_index_ring = 1.00
+roll_index_pinky = 0.95
+roll_middle_ring = 1.00
+roll_middle_pinky = 0.90
+roll_ring_pinky = 0.85
 # 같은 손가락 스킵그램(사이에 다른 손가락 한 번) 페널티 배율. SFB와 같은 식에 곱함 (1 = SFB와 같은 무게).
 # 사이에 한 번 치는 동안 손가락이 미리 움직일 수 있어 SFB보다 덜 불편하므로 낮춰 둠
 sfs = 0.5

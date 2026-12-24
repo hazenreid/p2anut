@@ -294,7 +294,8 @@ pub fn strip_wiki_markup_into(input: &[u8], out: &mut Vec<u8>) {
 // 6: 다시 단어 사이(양옆이 글자인) 공백만 셈. 세지 않는 공백도 경우별 개수는 출력. 글자끼리와 "글자 _ 글자"는 4·5와 같음
 // 7: 베이스 통계는 v6과 동일, 특수 키가 포함된 별도 위키 n-gram 집계 추가.
 // v8: retain four-key contexts for overlapping redirects.
-pub const PARSER_VERSION: u32 = 8;
+// v9: include ABA returns in overlapping four-key contexts.
+pub const PARSER_VERSION: u32 = 9;
 
 // 문장이 아니라 이름·링크 나열이 대부분인 문서: 목록 문서, 동음이의 문서, 집합 색인 문서
 // title, raw는 덤프 XML 그대로(이스케이프된 상태). 틀 이름 앞뒤 공백·대소문자는 무시

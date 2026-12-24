@@ -170,7 +170,7 @@ impl Layout {
       if p1 == EMPTY || p2 == EMPTY || p3 == EMPTY { continue; }
       let e = precomp.trigram(p1 as usize, p2 as usize, p3 as usize);
       if e.sfs_base > 0.0 && p1 != p3 { sfs += n; } // 같은 키 스킵그램(ere)은 배열로 피할 수 없어 빼고 셈
-      if e.roll_base < 0.0 {
+      if e.roll_base < 0.0 && p1 != p3 {
         redirect += n;
         let [x,y,z] = [p1,p2,p3].map(usize::from);
         for (u,v) in [(x,y),(y,z)] {
@@ -179,7 +179,7 @@ impl Layout {
         if precomp.bigram(y,z).rolling_base > 0.0 {
           for &(j,w) in &corpus.overlaps.after[idx] {
             let p4 = self.pos[corpus.nz_trigrams[j].2 as usize];
-            if p4 != EMPTY && precomp.trigram(y,z,p4 as usize).roll_base < 0.0 { cancelled -= w; }
+            if p4 != EMPTY && p4 != p2 && precomp.trigram(y,z,p4 as usize).roll_base < 0.0 { cancelled -= w; }
           }
         }
       }
@@ -495,9 +495,9 @@ mod tests {
   }
 
   #[test]
-  fn overlapping_redirects_cancel_each_pair_once() {
+  fn overlapping_redirects_and_returns_discount_each_pair_once() {
     let base = Layout::parse("buof..mlgv\nrien..at_d\nwxys..hkcp").unwrap();
-    for input in ["rein", "rei\nein", "rein\nrei\nein", "reinrein"] {
+    for input in ["rein", "rei\nein", "rein\nrei\nein", "reinrein", "ene", "enen", "enenen", "inene", "enein", "enenein"] {
       let mut f = crate::corpus::FastCorpus::new();
       crate::wiki::analyze_bytes(input.as_bytes(), &mut f);
       let stats = f.into_stats();
@@ -511,17 +511,20 @@ mod tests {
         let mut want = 0.0;
         for line in input.lines() {
           let pos: Vec<_> = line.bytes().map(|b| base.pos[(b-b'a') as usize] as usize).collect();
-          let mut cancelled = vec![false;pos.len()];
+          let mut retained = vec![1.0_f64;pos.len()];
           for (i,t) in pos.windows(3).enumerate() {
             let event = pc.trigram(t[0],t[1],t[2]);
             if event.redirect_cost > 0.0 {
-              cancelled[i] = true;
-              cancelled[i+1] = true;
+              retained[i] = 0.0;
+              retained[i+1] = 0.0;
               want -= f64::from(event.redirect_cost);
+            } else if t[0] == t[2] {
+              retained[i] = retained[i].min(0.65);
+              retained[i+1] = retained[i+1].min(0.65);
             } else { want += f64::from(event.roll_base); }
           }
           for (i,p) in pos.windows(2).enumerate() {
-            if !cancelled[i] { want += f64::from(pc.bigram(p[0],p[1]).rolling_base); }
+            want += retained[i] * f64::from(pc.bigram(p[0],p[1]).rolling_base);
           }
         }
         assert!((l.score.rolling-want).abs()<1e-5, "{input}: {bonus}");

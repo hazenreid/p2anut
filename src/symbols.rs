@@ -46,6 +46,7 @@ pub struct Tables {
   pub(crate) roll: Vec<f64>,
   pub(crate) sfs: Vec<f64>,
   pub(crate) ssc: Vec<f64>,
+  cancelled: Vec<f64>,
   pub(crate) roll3: Vec<f64>,
   pub(crate) redirect: Vec<f64>,
   pub(crate) xsfs: Vec<f64>,
@@ -62,7 +63,7 @@ impl Tables {
     let grid = config.effort.grid();
     let mut t = Tables {
       eff: [0.0; N], sfb: vec![0.0; N * N], sc: vec![0.0; N * N], roll: vec![0.0; N * N],
-      sfs: vec![0.0; N * N * N], ssc: vec![0.0; N * N * N], roll3: vec![0.0; N * N * N], redirect: vec![0.0; N * N * N],
+      sfs: vec![0.0; N * N * N], ssc: vec![0.0; N * N * N], cancelled: vec![0.0; N * N * N], roll3: vec![0.0; N * N * N], redirect: vec![0.0; N * N * N],
       xsfs: vec![0.0; N * N], xssc: vec![0.0; N * N], bg: vec![0.0; N * N], tg: vec![0.0; N * N * N], x: vec![0.0; N * N],
     };
     for p in 0..N { t.eff[p] = f64::from(grid[p / COLS][p % COLS]) * f64::from(config.costs.effort); }
@@ -83,6 +84,7 @@ impl Tables {
           let e = precomp.trigram(p1, p2, p3);
           t.sfs[j] = f64::from(e.sfs_base) * a_sfb;
           t.ssc[j] = f64::from(e.skip_scissors_base) * a_sc;
+          t.cancelled[j] = f64::from(e.cancelled);
           t.roll3[j] = f64::from(e.roll_base);
           t.redirect[j] = f64::from(e.redirect_cost);
           t.tg[j] = t.sfs[j] + t.ssc[j] - t.roll3[j];
@@ -342,22 +344,23 @@ impl<'a> Problem<'a> {
     self.t.tg[(pa * N + pb) * N + pc]
   }
 
-  // Shared pair bonus restored once when both neighboring triples redirect.
+  // Restore the smaller of two discounts on a shared pair.
   fn overlap(&self, st: &State, i: usize, changed: Option<&Work>) -> f64 {
     let (a,b,c,_) = self.g.tri[i];
-    let redirects = |a:u8,b:u8,c:u8| {
+    let discount = |a:u8,b:u8,c:u8| {
       let [x,y,z] = [a,b,c].map(|k| st.pos[k as usize] as usize);
-      !Self::tapped(st,a,b) && !Self::tapped(st,b,c) && self.t.roll3[(x*N+y)*N+z] < 0.0
+      if Self::tapped(st,a,b) || Self::tapped(st,b,c) { 0.0 } else { self.t.cancelled[(x*N+y)*N+z] }
     };
-    if !redirects(a,b,c) { return 0.0; }
+    let fraction = discount(a,b,c);
+    if fraction == 0.0 { return 0.0; }
     let pair = |x:u8,y:u8| self.t.roll[st.pos[x as usize] as usize*N + st.pos[y as usize] as usize];
     let mut credit = 0.0;
     for &(j,w) in &self.g.overlaps.after[i] {
-      if redirects(b,c,self.g.tri[j].2) { credit += pair(b,c)*w; }
+      credit += fraction.min(discount(b,c,self.g.tri[j].2)) * pair(b,c) * w;
     }
     if let Some(work) = changed {
       for &(j,w) in &self.g.overlaps.before[i] {
-        if work.tmark[j] != work.stamp && redirects(self.g.tri[j].0,a,b) { credit += pair(a,b)*w; }
+        if work.tmark[j] != work.stamp { credit += fraction.min(discount(self.g.tri[j].0,a,b)) * pair(a,b) * w; }
       }
     }
     credit
@@ -757,7 +760,7 @@ mod tests {
   // 뒤집은 grid 1등 (스페이스가 오른손 검지 홈)
   const BASE: &str = "plou.qbdfk\ncthe.x_snr\nwgja.zivmy\n";
   const CODE: &str = "fn new(&self, name: &str) -> Result<(), Error> {\nlet v: Vec<_> = items.iter().map(|x| x * 2).collect();\n\
-    match self.kind { Some(k) => k, None => return Ok(()) }\n#[derive(Debug, Clone)]\nprintln!(\"{:?} {}\\n\", a, b);\n\
+    +-+-+-\nmatch self.kind { Some(k) => k, None => return Ok(()) }\n#[derive(Debug, Clone)]\nprintln!(\"{:?} {}\\n\", a, b);\n\
     if a != b && c == d || !e { x += y[i] - z / 2; }\nuse std::io::{self, Read}; // note\nlet s = 'c'; let t = \"it's\";\nx ^= y % 3; @ ~ $ `\n";
 
   fn ngrams() -> Ngrams {

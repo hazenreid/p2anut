@@ -29,6 +29,25 @@ pub struct Weights {
   // 스킵 풀 시저스(1·3번 키가 인접 손가락 두 줄 차이) 페널티 배율. 풀 시저스 식에 곱함. 0(기본) = 끔
   #[serde(default)]
   pub skip_scissors: f32,
+  #[serde(default = "default_return_roll")]
+  pub return_roll: f32,
+  #[serde(default = "default_skip_half_scissors")]
+  pub skip_half_scissors: f32,
+  #[serde(default = "default_skip_lateral")]
+  pub skip_lateral: f32,
+  #[serde(default = "default_one")]
+  pub roll_index_middle: f32,
+  #[serde(default = "default_one")]
+  pub roll_index_ring: f32,
+  #[serde(default = "default_roll_index_pinky")]
+  pub roll_index_pinky: f32,
+  #[serde(default = "default_one")]
+  pub roll_middle_ring: f32,
+  #[serde(default = "default_roll_middle_pinky")]
+  pub roll_middle_pinky: f32,
+  #[serde(default = "default_roll_ring_pinky")]
+  pub roll_ring_pinky: f32,
+
   // 같은 손가락 스킵그램(1·3번 키가 같은 손가락, 가운데는 다른 손가락) 페널티 배율. SFB와 같은 식에 곱해 sfb 항목에 더함.
   // 1(기본) = SFB와 같은 무게 (예전 동작)
   #[serde(default = "default_one")]
@@ -39,6 +58,12 @@ pub struct Weights {
   pub sfs_same_key: Option<f32>,
 }
 
+fn default_return_roll() -> f32 { 0.65 }
+fn default_skip_half_scissors() -> f32 { 0.25 }
+fn default_skip_lateral() -> f32 { 0.2 }
+fn default_roll_index_pinky() -> f32 { 0.95 }
+fn default_roll_middle_pinky() -> f32 { 0.9 }
+fn default_roll_ring_pinky() -> f32 { 0.85 }
 fn default_long_sfb() -> f32 { 1.25 }
 fn default_one() -> f32 { 1.0 }
 
@@ -463,6 +488,21 @@ impl Config {
     if !w.two_row_sfb.is_finite() || w.two_row_sfb < 0.0 {
       anyhow::bail!("weights.two_row_sfb must be finite and non-negative");
     }
+    if !(0.0..=1.0).contains(&w.return_roll) {
+      anyhow::bail!("weights.return_roll must be in 0..=1");
+    }
+    for (name, v) in [
+      ("skip_half_scissors", w.skip_half_scissors),
+      ("skip_lateral", w.skip_lateral),
+      ("roll_index_middle", w.roll_index_middle),
+      ("roll_index_ring", w.roll_index_ring),
+      ("roll_index_pinky", w.roll_index_pinky),
+      ("roll_middle_ring", w.roll_middle_ring),
+      ("roll_middle_pinky", w.roll_middle_pinky),
+      ("roll_ring_pinky", w.roll_ring_pinky),
+    ] {
+      anyhow::ensure!(v.is_finite() && v >= 0.0, "weights.{name} must be finite and non-negative");
+    }
     if w.gap < 0.0 || w.row < 0.0 || w.center < 0.0 || w.outroll < 0.0 || w.roll_row() < 0.0 || w.half_scissors < 0.0 || w.full_scissors_good < 0.0 || w.skip_scissors < 0.0 || w.sfs < 0.0 || w.sfs_same_key() < 0.0 || w.bad_redirect < 0.0 {
       anyhow::bail!("weights.gap, row, roll_row, center, outroll, half_scissors, full_scissors_good, skip_scissors, sfs, sfs_same_key, bad_redirect must be non-negative");
     }
@@ -517,6 +557,14 @@ mod tests {
     table.retain(|k, _| !k.starts_with("wikipedia_") && !k.ends_with("_coverage"));
     table.extend(toml::from_str::<toml::Table>(extra).unwrap());
     toml::Value::Table(table).try_into().unwrap()
+  }
+
+  #[test]
+  fn older_weight_tables_get_roll_and_skip_defaults() {
+    let w: Weights = toml::from_str("gap=0.9\nrow=0.97\ncenter=2.5\noutroll=0.7").unwrap();
+    assert_eq!([w.return_roll, w.skip_half_scissors, w.skip_lateral], [0.65, 0.25, 0.20]);
+    assert_eq!([w.roll_index_middle, w.roll_index_ring, w.roll_middle_ring], [1.0; 3]);
+    assert_eq!([w.roll_index_pinky, w.roll_middle_pinky, w.roll_ring_pinky], [0.95, 0.90, 0.85]);
   }
 
   #[test]

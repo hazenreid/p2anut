@@ -47,7 +47,7 @@ impl CorpusArrays {
 
 }
 
-// Directed edges ABC -> BCD. Only visit neighbors of an actual redirect.
+// Directed edges ABC -> BCD. Track shared pairs in redirects and returns.
 // The reverse index handles a move affecting D alone without double counting
 // edges where both triples changed.
 #[derive(Clone)]
@@ -71,20 +71,20 @@ impl Overlaps {
     let mut out = Self::empty(tri.len());
     let mut by_first = HashMap::<[u8;2], Vec<(usize,u8,f64)>>::new();
     for (j,&([b,c,d],n)) in tri.iter().enumerate() {
-      if b != d { by_first.entry([b,c]).or_default().push((j,d,n)); }
+      if b != c && c != d { by_first.entry([b,c]).or_default().push((j,d,n)); }
     }
     for (i,&([a,b,c],left)) in tri.iter().enumerate() {
-      if a == c { continue; }
+      if a == b || b == c { continue; }
       let Some(tails) = by_first.get(&[b,c]) else { continue };
       let pair = (crate::keycorpus::key_char(b),crate::keycorpus::key_char(c));
       let total = *stats.bigrams.get(&pair).unwrap_or(&0) as f64 * scale;
       if total <= 0.0 { continue; }
       for &(j,d,right) in tails {
         let weight = match &stats.contexts {
-          Some(q) => *q.quads.get(&[a,b,c,d]).unwrap_or(&0) as f64 * scale,
+          Some(q) if !q.legacy || (a != c && b != d) => *q.quads.get(&[a,b,c,d]).unwrap_or(&0) as f64 * scale,
           // Older files lack four-key observations. Estimate P(A,D | BC)
           // by conditional independence, not by treating every ABC as ABCD.
-          None => left * right / total,
+          _ => left * right / total,
         };
         if weight > 0.0 { out.add(i,j,weight.min(left).min(right)); }
       }
@@ -99,19 +99,21 @@ impl CorpusArrays {
                  changed: Option<(&[u32],u32)>) -> f64 {
     let (a,b,c,_) = self.nz_trigrams[i];
     let [x,y,z] = [a,b,c].map(|id| pos[id as usize] as usize);
+    // Restore only the smaller cancellation so the strongest one wins.
+    let fraction = pc.trigram(x,y,z).cancelled;
     let mut credit = 0.0;
     for &(j,w) in &self.overlaps.after[i] {
       let d = pos[self.nz_trigrams[j].2 as usize];
-      if d != crate::layout::EMPTY && pc.trigram(y,z,d as usize).roll_base < 0.0 {
-        credit += w * f64::from(pc.bigram(y,z).rolling_base);
+      if d != crate::layout::EMPTY {
+        credit += w * f64::from(fraction.min(pc.trigram(y,z,d as usize).cancelled)) * f64::from(pc.bigram(y,z).rolling_base);
       }
     }
     if let Some((marks,stamp)) = changed {
       for &(j,w) in &self.overlaps.before[i] {
         if marks[j] == stamp { continue; }
         let prev = pos[self.nz_trigrams[j].0 as usize];
-        if prev != crate::layout::EMPTY && pc.trigram(prev as usize,x,y).roll_base < 0.0 {
-          credit += w * f64::from(pc.bigram(x,y).rolling_base);
+        if prev != crate::layout::EMPTY {
+          credit += w * f64::from(fraction.min(pc.trigram(prev as usize,x,y).cancelled)) * f64::from(pc.bigram(x,y).rolling_base);
         }
       }
     }
@@ -119,28 +121,31 @@ impl CorpusArrays {
   }
 }
 
-// A shared pair BC can only occur in two redirects when both ABC and BCD
-// have three distinct keys. Store just those four-key contexts, sparsely.
+// Adjacent redirects and ABA returns can both discount the shared pair BC.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Contexts {
+  // Older parsers omitted ABA windows. Derived from the file header.
+  #[serde(skip)]
+  legacy: bool,
   pub quads: HashMap<[u8; 4], u64>,
   pub repeats: [u64; 26],
 }
 
 impl Contexts {
   pub fn record(&mut self, [a,b,c]: [u8;3], d: u8) {
-    if a != b && a != c && b != c && b != d && c != d {
+    if a != b && b != c && c != d {
       *self.quads.entry([a,b,c,d]).or_default() += 1;
     }
   }
 
   pub fn merge(&mut self, other: &Self) {
+    self.legacy |= other.legacy;
     for (a,b) in self.repeats.iter_mut().zip(other.repeats) { *a += b; }
     for (&k, &n) in &other.quads { *self.quads.entry(k).or_default() += n; }
   }
 
   pub fn scaled(&self, factor: f64) -> Self {
-    Self { quads: self.quads.iter().filter_map(|(&k,&n)| {
+    Self { legacy: self.legacy, quads: self.quads.iter().filter_map(|(&k,&n)| {
       let count = (n as f64 * factor).round() as u64;
       (count > 0).then_some((k,count))
     }).collect(), repeats: self.repeats.map(|n| (n as f64 * factor).round() as u64) }
@@ -371,6 +376,7 @@ impl CorpusStats {
         (a, _) if kb == 0.0 => a.as_ref().map(|x| x.scaled(ka)),
         (_, b) if ka == 0.0 => b.as_ref().map(|x| x.scaled(kb)),
         (Some(a), Some(b)) => Some(Contexts {
+          legacy: a.legacy || b.legacy,
           quads: blend(&a.quads, ka, &b.quads, kb),
           repeats: std::array::from_fn(|i| (a.repeats[i] as f64 * ka + b.repeats[i] as f64 * kb).round() as u64),
         }),
@@ -458,10 +464,13 @@ impl CorpusStats {
     let parser_version = word(magic.len() + 4);
     let mut payload = &bytes[header..];
     let (letters,bigrams,trigrams) = bincode::deserialize_from(&mut payload)?;
-    let contexts = if payload.is_empty() && ((magic == CORPUS_MAGIC && parser_version < 8)
+    let mut contexts: Option<Contexts> = if payload.is_empty() && ((magic == CORPUS_MAGIC && parser_version < 8)
         || (magic == crate::keycorpus::CODE_MAGIC && parser_version < 6)) {
       None
     } else { bincode::deserialize(payload)? };
+    if let Some(q) = &mut contexts {
+      q.legacy = parser_version < if magic == CORPUS_MAGIC { 9 } else { 7 };
+    }
     Ok((Self { letters, bigrams, trigrams, contexts }, parser_version))
   }
 
@@ -526,6 +535,22 @@ mod tests {
   }
 
   #[test]
+  fn legacy_returns_estimate_missing_contexts_only() {
+    let mut f = FastCorpus::new();
+    crate::wiki::analyze_bytes(b"enen", &mut f);
+    let mut stats = f.into_stats();
+    let count = |s: &CorpusStats| s.to_arrays().overlaps.after.iter().flatten().map(|x| x.1).sum::<f64>();
+    assert_eq!(count(&stats), 1.0);
+    stats.contexts.as_mut().unwrap().quads.clear();
+    assert_eq!(count(&stats), 0.0);
+    let path = std::env::temp_dir().join(format!("p2anut-return-{}.bin", std::process::id()));
+    stats.save(path.to_str().unwrap(), 8).unwrap();
+    let (old, _) = CorpusStats::load(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(count(&old), 1.5);
+  }
+
+  #[test]
   fn trim_breaks_ties_by_key() {
     // 빈도가 모두 같으면 90% 경계에서 어떤 항목이 남는지가 HashMap 순서에 좌우되면 안 됨
     for _ in 0..20 {
@@ -583,9 +608,9 @@ mod tests {
     let path = dir.join("c.bin");
     let path = path.to_str().unwrap();
     let s = crate::test_util::stats();
-    s.save(path, 7).unwrap();
+    s.save(path, crate::dump::PARSER_VERSION).unwrap();
     let (loaded, ver) = CorpusStats::load(path).unwrap();
-    assert_eq!((loaded, ver), (s.clone(), 7));
+    assert_eq!((loaded, ver), (s.clone(), crate::dump::PARSER_VERSION));
     // 헤더 없는 예전 형식(bincode만)은 거부
     std::fs::write(path, bincode::serialize(&s).unwrap()).unwrap();
     assert!(CorpusStats::load(path).unwrap_err().to_string().contains("old-format"));
