@@ -67,6 +67,11 @@ pub fn knobs() -> Vec<Knob> {
       apply: |c, f| { c.weights.sfs_same_key = Some(c.weights.sfs_same_key()); c.weights.sfs *= f; } },
     field!("weights.half_scissors", weights.half_scissors),
     field!("weights.full_scissors_good", weights.full_scissors_good),
+    field!("weights.contortion", weights.contortion),
+    field!("weights.wide_scissors", weights.wide_scissors),
+    field!("weights.wide_scissors_good", weights.wide_scissors_good),
+    field!("weights.far_scissors", weights.far_scissors),
+    field!("weights.far_scissors_good", weights.far_scissors_good),
     field!("weights.skip_scissors", weights.skip_scissors),
     // row는 SFB·시저스의 행 배율만 흔듦 (롤의 행 배율은 roll_row에서 따로)
     Knob { name: "weights.row", show: |c| format!("{:.2}", c.weights.row),

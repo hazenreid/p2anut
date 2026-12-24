@@ -169,7 +169,8 @@ impl Layout {
       tg += n;
       if p1 == EMPTY || p2 == EMPTY || p3 == EMPTY { continue; }
       let e = precomp.trigram(p1 as usize, p2 as usize, p3 as usize);
-      if e.sfs_base > 0.0 && p1 != p3 { sfs += n; } // 같은 키 스킵그램(ere)은 배열로 피할 수 없어 빼고 셈
+      if e.sfs_base > 0.0 && p1 != p3 && crate::precomp::finger(p1 as usize) == crate::precomp::finger(p3 as usize)
+          && crate::precomp::finger(p1 as usize) != crate::precomp::finger(p2 as usize) { sfs += n; } // 같은 키 스킵그램(ere)은 배열로 피할 수 없어 빼고 셈
       if e.roll_base < 0.0 && p1 != p3 {
         redirect += n;
         let [x,y,z] = [p1,p2,p3].map(usize::from);
@@ -418,17 +419,18 @@ pub fn scoring(arrays: &CorpusArrays, c: &crate::config::Config) -> (Precomp, Sc
 }
 
 // 대표 사건 (왼손): 검지 홈(1,3)·검지 윗줄(0,3)·중지 홈(1,2)·중지 아랫줄(2,2). 롤·리다이렉트의 대표 사건은 Precomp에 있음
+#[cfg(test)]
 const REF_INDEX_HOME: usize = COLS + 3;
+#[cfg(test)]
 const REF_INDEX_TOP: usize = 3;
 #[cfg(test)]
 const REF_MIDDLE_HOME: usize = COLS + 2;
+#[cfg(test)]
 const REF_MIDDLE_BOTTOM: usize = 2 * COLS + 2;
 
 // [costs]의 대표 사건 비용으로 정한 (sfb, scissors) 원래 점수 1단위당 비용
 pub fn event_units(precomp: &Precomp, c: &crate::config::Costs) -> (f64, f64) {
-  let per = |cost: f32, base: f32| if base > 0.0 { f64::from(cost) / f64::from(base) } else { 0.0 };
-  (per(c.sfb, precomp.bigram(REF_INDEX_HOME, REF_INDEX_TOP).sfb_base),
-   per(c.full_scissors, precomp.bigram(REF_MIDDLE_BOTTOM, REF_INDEX_TOP).scissors_base))
+  crate::precomp::event_units(&precomp.bigrams, c)
 }
 
 // [costs]의 대표 사건 비용을 원래 점수 1단위당 비용으로 환산

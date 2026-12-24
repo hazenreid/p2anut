@@ -29,6 +29,16 @@ pub struct Weights {
   // 스킵 풀 시저스(1·3번 키가 인접 손가락 두 줄 차이) 페널티 배율. 풀 시저스 식에 곱함. 0(기본) = 끔
   #[serde(default)]
   pub skip_scissors: f32,
+  #[serde(default = "default_contortion")]
+  pub contortion: f32,
+  #[serde(default = "default_wide_scissors")]
+  pub wide_scissors: f32,
+  #[serde(default = "default_wide_scissors_good")]
+  pub wide_scissors_good: f32,
+  #[serde(default = "default_far_scissors")]
+  pub far_scissors: f32,
+  #[serde(default = "default_far_scissors_good")]
+  pub far_scissors_good: f32,
   #[serde(default = "default_return_roll")]
   pub return_roll: f32,
   #[serde(default = "default_skip_half_scissors")]
@@ -58,6 +68,11 @@ pub struct Weights {
   pub sfs_same_key: Option<f32>,
 }
 
+fn default_contortion() -> f32 { 0.3 }
+fn default_wide_scissors() -> f32 { 0.25 }
+fn default_wide_scissors_good() -> f32 { 0.1 }
+fn default_far_scissors() -> f32 { 0.15 }
+fn default_far_scissors_good() -> f32 { 0.05 }
 fn default_return_roll() -> f32 { 0.65 }
 fn default_skip_half_scissors() -> f32 { 0.25 }
 fn default_skip_lateral() -> f32 { 0.2 }
@@ -492,6 +507,11 @@ impl Config {
       anyhow::bail!("weights.return_roll must be in 0..=1");
     }
     for (name, v) in [
+      ("contortion", w.contortion),
+      ("wide_scissors", w.wide_scissors),
+      ("wide_scissors_good", w.wide_scissors_good),
+      ("far_scissors", w.far_scissors),
+      ("far_scissors_good", w.far_scissors_good),
       ("skip_half_scissors", w.skip_half_scissors),
       ("skip_lateral", w.skip_lateral),
       ("roll_index_middle", w.roll_index_middle),
@@ -562,6 +582,7 @@ mod tests {
   #[test]
   fn older_weight_tables_get_roll_and_skip_defaults() {
     let w: Weights = toml::from_str("gap=0.9\nrow=0.97\ncenter=2.5\noutroll=0.7").unwrap();
+    assert_eq!([w.contortion, w.wide_scissors, w.wide_scissors_good, w.far_scissors, w.far_scissors_good], [0.30, 0.25, 0.10, 0.15, 0.05]);
     assert_eq!([w.return_roll, w.skip_half_scissors, w.skip_lateral], [0.65, 0.25, 0.20]);
     assert_eq!([w.roll_index_middle, w.roll_index_ring, w.roll_middle_ring], [1.0; 3]);
     assert_eq!([w.roll_index_pinky, w.roll_middle_pinky, w.roll_ring_pinky], [0.95, 0.90, 0.85]);

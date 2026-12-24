@@ -45,6 +45,7 @@ pub struct BigramEntry {
 
 #[derive(Clone, Copy, Default)]
 pub struct TrigramEntry {
+  // sfs_base와 skip_scissors_base에는 해당 단위로 계산한 복합 동작 비용도 포함한다.
   pub sfs_base: f32,
   // 세 글자 롤의 추가 보너스(양수), 왕복의 보너스 조정 또는 리다이렉트(음수).
   // 바이그램 rolling_base와 같은 단위 (비용 단위, 검지 홈 키 한 번 = 1)
@@ -87,6 +88,12 @@ pub struct Precomp {
   pub cross: Box<[CrossEntry]>,
   pub alphabet_effort: Box<[f64]>, // Flattened: [pos_idx * CHARS + char_idx]
   pub min_hand_usage: f32,
+}
+
+pub fn event_units(bigrams: &[BigramEntry], c: &Costs) -> (f64, f64) {
+  let per = |cost: f32, base: f32| if base > 0.0 { f64::from(cost) / f64::from(base) } else { 0.0 };
+  (per(c.sfb, bigrams[REF_INDEX_HOME*N + REF_INDEX_TOP].sfb_base),
+   per(c.full_scissors, bigrams[REF_MIDDLE_BOTTOM*N + REF_INDEX_TOP].scissors_base))
 }
 
 impl Precomp {
@@ -198,10 +205,18 @@ impl Precomp {
           let gap_dist = f1.abs_diff(f2);
           if is_center {
             entry.scissors_base = lsb_scale * lsb_shape(p1, p2);
-          } else if gap_dist <= 1 && row_dist == 2 {
-            // 풀 시저스: 긴 손가락이 아래면 1.0, 위(편한 방향)면 full_scissors_good 배
-            let dir = if long_finger_lower(f1, r1, f2, r2) { 1.0 } else { weights.full_scissors_good };
-            entry.scissors_base = dir * effort_sum * (1.0 + weights.row * row_dist as f32);
+          } else if row_dist == 2 {
+            // 간격별 배율은 모두 나쁜 방향 풀 시저스 기준. 가운데 열은 위에서 이미 처리.
+            let scale = match (gap_dist, long_finger_lower(f1, r1, f2, r2)) {
+              (1, true) => 1.0,
+              (1, false) => weights.full_scissors_good,
+              (2, true) => weights.wide_scissors,
+              (2, false) => weights.wide_scissors_good,
+              (3, true) => weights.far_scissors,
+              (3, false) => weights.far_scissors_good,
+              _ => unreachable!("distinct fingers on one hand"),
+            };
+            entry.scissors_base = scale * effort_sum * (1.0 + weights.row * row_dist as f32);
           } else if is_bad_half_scissor(f1, r1, f2, r2) {
             // 나쁜 방향 하프 시저스: 풀 시저스처럼 롤이 아닌 시저스로 분류
             entry.scissors_base = weights.half_scissors * effort_sum * (1.0 + weights.row * row_dist as f32);
@@ -212,6 +227,9 @@ impl Precomp {
       }
     }
 
+    // SFB와 시저스의 원점수 단위가 달라 실제 비용으로 비교한다.
+    let (sfb_unit, sc_unit) = event_units(&bigrams, costs);
+    let movement = |b: &BigramEntry| f64::from(b.sfb_base)*sfb_unit + f64::from(b.scissors_base)*sc_unit;
     for p1 in 0..N {
       let (r1, f1, e1, ic1, il1) = pos_info[p1];
       for p2 in 0..N {
@@ -261,6 +279,15 @@ impl Precomp {
                 entry.roll_base = -pair_bonus - cost;
               }
             }
+          }
+          // 두 직접 이동 중 더 작은 쪽의 항목에 추가 비용을 합산한다.
+          // 롤이나 반대 손 전환이 하나라도 있으면 작은 비용은 0이다.
+          if il1 == il2 && il2 == il3 && weights.contortion > 0.0 {
+            let ab = &bigrams[p1*N + p2];
+            let bc = &bigrams[p2*N + p3];
+            let smaller = if movement(ab) <= movement(bc) { ab } else { bc };
+            entry.sfs_base += weights.contortion * smaller.sfb_base;
+            entry.skip_scissors_base += weights.contortion * smaller.scissors_base;
           }
         }
       }
@@ -358,6 +385,54 @@ mod tests {
   // 세 글자 전체의 롤 값 (두 쌍의 바이그램 + 트라이그램). 비용 단위, 양수 = 이득
   fn whole3(pc: &Precomp, p1: usize, p2: usize, p3: usize) -> f32 {
     pc.bigram(p1, p2).rolling_base + pc.bigram(p2, p3).rolling_base + pc.trigram(p1, p2, p3).roll_base
+  }
+
+  #[test]
+  fn nonadjacent_jumps_use_gap_and_posture_on_both_hands() {
+    let mut w = crate::test_util::weights();
+    let build = |w: &Weights| Precomp::new(&[1; crate::layout::CHARS], w, &Costs::default(), &EffortGrid::default(), 0.4);
+    let pc = build(&w);
+    let grid = EffortGrid::default().grid();
+    for (top,bottom,scale) in [(0,22,0.25), (2,20,0.10), (0,23,0.15), (3,20,0.05)] {
+      let expected = scale * (grid[0][top]+grid[2][bottom-20]) * (1.0 + 2.0*w.row);
+      for (a,b) in [(top,bottom), (9-top,49-bottom)] {
+        assert!((pc.bigram(a,b).scissors_base-expected).abs() < 1e-5);
+        assert_eq!(pc.bigram(a,b).scissors_base, pc.bigram(b,a).scissors_base);
+      }
+    }
+    w.wide_scissors = 0.0;
+    w.wide_scissors_good = 0.0;
+    w.far_scissors = 0.0;
+    w.far_scissors_good = 0.0;
+    let off = build(&w);
+    assert_eq!(off.bigram(0,22).scissors_base, 0.0);
+    for (a,b) in [(0,21), (0,24), (0,20), (0,27), (0,12)] {
+      assert_eq!(pc.bigram(a,b).scissors_base, off.bigram(a,b).scissors_base);
+    }
+  }
+
+  #[test]
+  fn contortion_uses_cheaper_direct_cost_after_normalization() {
+    let mut w = crate::test_util::weights();
+    let costs = Costs { sfb: 3.0, full_scissors: 9.6, ..Costs::default() };
+    let build = |w: &Weights| Precomp::new(&[1; crate::layout::CHARS], w, &costs, &EffortGrid::default(), 0.4);
+    let pc = build(&w);
+    w.contortion = 0.0;
+    let off = build(&w);
+    let (sfb, sc) = event_units(&pc.bigrams, &costs);
+    let extra = |a,b,c| {
+      let cost = |p: &Precomp| {
+        let t = p.trigram(a,b,c);
+        f64::from(t.sfs_base)*sfb + f64::from(t.skip_scissors_base)*sc
+      };
+      cost(&pc) - cost(&off)
+    };
+    assert!((extra(12,22,12)-0.90).abs() < 1e-5); // eye
+    assert!((extra(22,3,22)-2.88).abs() < 1e-5); // yfy
+    assert!((extra(12,22,3)-0.90).abs() < 1e-5); // SFB + full scissor
+    assert!((extra(3,22,12)-0.90).abs() < 1e-5);
+    assert_eq!(extra(2,12,13), 0.0); // oen ends in a roll
+    assert_eq!(extra(12,17,3), 0.0); // opposite hand
   }
 
   #[test]

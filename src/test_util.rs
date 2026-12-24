@@ -19,7 +19,8 @@ pub fn stats() -> CorpusStats {
 }
 
 pub fn weights() -> Weights {
-  Weights { return_roll: 0.65, skip_half_scissors: 0.25, skip_lateral: 0.20,
+  Weights { contortion: 0.3, wide_scissors: 0.25, wide_scissors_good: 0.1, far_scissors: 0.15, far_scissors_good: 0.05,
+    return_roll: 0.65, skip_half_scissors: 0.25, skip_lateral: 0.20,
     roll_index_middle: 1.0, roll_index_ring: 1.0, roll_index_pinky: 0.95, roll_middle_ring: 1.0, roll_middle_pinky: 0.90, roll_ring_pinky: 0.85,
     two_row_sfb: 1.25, gap: 0.78, row: 0.97, center: 2.5, outroll: 0.70, bad_redirect: 1.0, roll_row: None, half_scissors: 1.0, full_scissors_good: 0.5, skip_scissors: 0.5, sfs: 1.0, sfs_same_key: None }
 }
