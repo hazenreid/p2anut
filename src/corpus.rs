@@ -7,7 +7,6 @@ use crate::keycorpus::KeyCorpus;
 
 #[derive(Clone)]
 pub struct CorpusArrays {
-  pub keys: Vec<char>,
   pub freq: Box<[u64]>,
   pub nz_bigrams: Vec<(u8, u8, u64)>,
   pub nz_trigrams: Vec<(u8, u8, u8, u64)>,
@@ -34,17 +33,6 @@ fn index_lists(members: impl Iterator<Item = Vec<u8>>) -> (Vec<usize>, [usize; C
   }
   offsets[CHARS] = flat.len();
   (flat, offsets)
-}
-
-impl CorpusArrays {
-  // 빈도 최하위 n글자의 id 비트마스크 (동률은 id 순). n = 0이면 0 (제약 없음)
-  #[cfg(test)]
-  pub fn rare_mask(&self, n: usize) -> u32 {
-    let mut ids: Vec<usize> = (0..26).collect();
-    ids.sort_by_key(|&i| (self.freq[i], i));
-    ids.iter().take(n).fold(0, |m, &i| m | 1 << i)
-  }
-
 }
 
 // Directed edges ABC -> BCD. Track shared pairs in redirects and returns.
@@ -317,7 +305,6 @@ impl CorpusStats {
 
   // 배치할 키는 a-z와 공백(id 26, 27번째 키). 공백이 낀 n-gram도 글자끼리의 것과 똑같이 씀
   pub fn to_arrays(&self) -> CorpusArrays {
-    let keys: Vec<char> = ('a'..='z').chain(std::iter::once(' ')).collect();
     let lu = |ch: char| if ch == ' ' { Some(26) } else { ch.is_ascii_lowercase().then(|| ch as u8 - b'a') };
 
     let mut freq = vec![0u64; CHARS].into_boxed_slice();
@@ -343,7 +330,7 @@ impl CorpusStats {
     let (trigram_flat, trigram_offsets) = index_lists(nz_trigrams.iter().map(|&(a, b, c, _)| vec![a, b, c]));
 
     let overlaps = Overlaps::new(self, nz_trigrams.iter().map(|&(a,b,c,n)| ([a,b,c],n as f64)), 1.0);
-    CorpusArrays { keys, freq, nz_bigrams, nz_trigrams, overlaps, bigram_flat, bigram_offsets, trigram_flat, trigram_offsets }
+    CorpusArrays { freq, nz_bigrams, nz_trigrams, overlaps, bigram_flat, bigram_offsets, trigram_flat, trigram_offsets }
   }
 
   // 모든 트라이그램 창 (공백 = id 26). 결과의 창 기준 통계 표시용
@@ -659,8 +646,6 @@ mod tests {
   fn space_is_the_27th_key() {
     let stats = crate::test_util::stats();
     let g = stats.to_arrays();
-    assert_eq!(g.keys.len(), 27);
-    assert_eq!(g.keys[26], ' ');
     assert_eq!(g.freq[26], stats.letters[&' ']);
     // 글자끼리와 공백이 낀 n-gram이 모두 일반 n-gram으로 들어감
     assert_eq!(g.nz_bigrams.len(), stats.bigrams.len());

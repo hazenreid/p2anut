@@ -102,8 +102,6 @@ pub fn knobs() -> Vec<Knob> {
   ]
 }
 
-// 총점 → 글자 100개당 비용
-
 fn rescore(arrays: &CorpusArrays, precomp: &Precomp, norm: &ScoreNorm, cands: &[Layout]) -> Vec<i64> {
   cands.iter().map(|l| { let mut l = *l; l.calc_scores(arrays, precomp); l.calc_total_score(norm); l.total }).collect()
 }
@@ -119,7 +117,7 @@ pub struct Outcome {
   pub gain: f64,
 }
 
-pub fn evaluate(arrays: &CorpusArrays, c: &Config, cands: &[Layout], base: usize, center_mask: u32) -> Outcome {
+pub fn evaluate(arrays: &CorpusArrays, c: &Config, cands: &[Layout], base: usize) -> Outcome {
   let (precomp, norm) = scoring(arrays, c);
   let totals = rescore(arrays, &precomp, &norm, cands);
   let mut winner = base;
@@ -127,14 +125,13 @@ pub fn evaluate(arrays: &CorpusArrays, c: &Config, cands: &[Layout], base: usize
   let rival = totals.iter().enumerate().filter(|&(i, &t)| i != base && t > PENALTY_SCORE).map(|(_, &t)| t).max();
   let rival_lead = rival.map(|t| cost_per_100(totals[base]) - cost_per_100(t));
   let start = cands[base];
-  let o = Optimizer::new(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone(), center_mask);
+  let o = Optimizer::new(arrays.clone(), &precomp, &norm, 1, 1, c.sa.clone());
   let descended = o.descend(start);
-  let moved = (0..arrays.keys.len()).filter(|&i| descended.pos[i] != start.pos[i]).map(|i| shown(arrays.keys[i])).collect();
+  let moved = (0..CHARS).filter(|&i| descended.pos[i] != start.pos[i]).map(|i| crate::layout::key_char(i as u8)).collect();
   Outcome { winner, rival_lead, descended, moved, gain: cost_per_100(totals[base]) - cost_per_100(descended.total) }
 }
 
 // 글자 목록 표시용: 스페이스는 '_'
-fn shown(ch: char) -> char { if ch == ' ' { '_' } else { ch } }
 
 pub fn compact(l: &Layout) -> String {
   (0..ROWS).map(|r| (0..COLS).map(|c| {
@@ -142,29 +139,16 @@ pub fn compact(l: &Layout) -> String {
   }).collect::<String>()).collect::<Vec<_>>().join("/")
 }
 
-fn mirrored(l: &Layout) -> [u8; ROWS * COLS] {
-  let mut s = l.slots;
-  for r in 0..ROWS { s[r * COLS..(r + 1) * COLS].reverse(); }
-  s
-}
-
-fn mirror_layout(l: &Layout) -> Layout {
-  let mut m = *l;
-  m.slots = mirrored(l);
-  for (p, &id) in m.slots.iter().enumerate() { if id < CHARS as u8 { m.pos[id as usize] = p as u8; } }
-  m
-}
-
 // 좌우를 뒤집은 배열은 같은 배열로 봄 (점수가 같음)
-fn canonical(l: &Layout) -> [u8; ROWS * COLS] { l.slots.min(mirrored(l)) }
+fn canonical(l: &Layout) -> [u8; ROWS * COLS] { l.slots.min(l.mirrored().slots) }
 
 // base와 자리가 다른 글자들과, 그 글자들이 타이핑에서 차지하는 비중(%). 좌우를 뒤집어 비교한 쪽이 덜 다르면 그쪽으로
 pub fn diff_letters(arrays: &CorpusArrays, base: &Layout, other: &Layout) -> (Vec<char>, f64) {
   let total: u64 = arrays.freq.iter().sum();
-  [*other, mirror_layout(other)].iter().map(|o| {
-    let ids: Vec<usize> = (0..arrays.keys.len()).filter(|&i| o.pos[i] != base.pos[i]).collect();
+  [*other, other.mirrored()].iter().map(|o| {
+    let ids: Vec<usize> = (0..CHARS).filter(|&i| o.pos[i] != base.pos[i]).collect();
     let share = ids.iter().map(|&i| arrays.freq[i] as f64).sum::<f64>() * 100.0 / total.max(1) as f64;
-    (ids.iter().map(|&i| shown(arrays.keys[i])).collect::<Vec<char>>(), share)
+    (ids.iter().map(|&i| crate::layout::key_char(i as u8)).collect::<Vec<char>>(), share)
   }).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default()
 }
 
@@ -236,7 +220,7 @@ fn label(i: usize) -> char {
 pub fn dedupe(cands: Vec<(String, Layout)>) -> Vec<(String, Layout)> {
   let mut out: Vec<(String, Layout)> = Vec::new();
   for (name, l) in cands {
-    if out.iter().any(|(_, o)| o.slots == l.slots || mirrored(o) == l.slots) {
+    if out.iter().any(|(_, o)| o.slots == l.slots || o.mirrored().slots == l.slots) {
       println!("[Sensitivity] skipping {name}: same layout (or its mirror) as an earlier candidate");
       continue;
     }
@@ -247,7 +231,7 @@ pub fn dedupe(cands: Vec<(String, Layout)>) -> Vec<(String, Layout)> {
 
 fn pct(f: f32) -> String { format!("{:+.0}%", (f - 1.0) * 100.0) }
 
-pub fn run(arrays: &CorpusArrays, config: &Config, cands: Vec<(String, Layout)>, center_mask: u32) {
+pub fn run(arrays: &CorpusArrays, config: &Config, cands: Vec<(String, Layout)>) {
   let mut cands = dedupe(cands);
   let layouts = |c: &[(String, Layout)]| c.iter().map(|(_, l)| *l).collect::<Vec<Layout>>();
   let (precomp, norm) = scoring(arrays, config);
@@ -256,7 +240,7 @@ pub fn run(arrays: &CorpusArrays, config: &Config, cands: Vec<(String, Layout)>,
   for (i, &t) in totals.iter().enumerate() { if t > totals[base] { base = i; } }
 
   // 기준 1등이 지금 설정에서 이미 근처 최적이 아니면, 근처 탐색 결과를 기준으로 삼음 (아니면 모든 칸이 바뀜으로 나옴)
-  let check = evaluate(arrays, config, &layouts(&cands), base, center_mask);
+  let check = evaluate(arrays, config, &layouts(&cands), base);
   if !check.moved.is_empty() {
     println!("[Sensitivity] note: [{}] {} is not a local optimum with the current settings: moving {} keys saves {:.2}; using that layout as the base",
       base + 1, cands[base].0, check.moved.len(), check.gain);
@@ -281,7 +265,7 @@ pub fn run(arrays: &CorpusArrays, config: &Config, cands: Vec<(String, Layout)>,
   let outcomes: Vec<Outcome> = cases.par_iter().map(|&(k, f)| {
     let mut c = config.clone();
     (knobs[k].apply)(&mut c, f);
-    evaluate(arrays, &c, &lays, base, center_mask)
+    evaluate(arrays, &c, &lays, base)
   }).collect();
   let names: Vec<&'static str> = knobs.iter().map(|k| k.name).collect();
   let report = build_report(arrays, &names, factors.len(), &outcomes, &lays, base);
@@ -320,8 +304,8 @@ mod tests {
     crate::config::load_config(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"))).unwrap()
   }
 
-  fn random_layouts(arrays: &CorpusArrays, n: usize) -> Vec<Layout> {
-    (0..n).map(|_| Layout::make_random(&arrays.keys, &[], 0)).collect()
+  fn random_layouts(n: usize) -> Vec<Layout> {
+    (0..n).map(|_| Layout::make_random(&[], 0)).collect()
   }
 
   fn totals_for(arrays: &CorpusArrays, c: &Config, ls: &[Layout]) -> Vec<i64> {
@@ -337,7 +321,7 @@ mod tests {
     let mut norm = crate::layout::init_score_norm(&arrays, &precomp, &c.costs, HandRule::from_config(&c));
     norm.finger_penalty = c.finger_penalty;
     norm.finger_limits = c.finger_limits;
-    let ls = random_layouts(&arrays, 20);
+    let ls = random_layouts(20);
     let want = rescore(&arrays, &precomp, &norm, &ls);
     for knob in knobs() {
       let mut k = c.clone();
@@ -354,7 +338,7 @@ mod tests {
     let arrays = test_util::stats().to_arrays();
     let mut c = config();
     c.min_hand_usage = 0.5; // 손 비율 감점이 거의 모든 배열에 붙게 해서 hand_penalty도 확인
-    let ls = random_layouts(&arrays, 30);
+    let ls = random_layouts(30);
     let want = totals_for(&arrays, &c, &ls);
     for knob in knobs() {
       let mut k = c.clone();
@@ -396,17 +380,16 @@ mod tests {
   fn evaluate_reports_no_change_at_a_local_optimum() {
     let arrays = test_util::stats().to_arrays();
     let c = config();
-    let mask = arrays.rare_mask(3);
     let (p, n) = scoring(&arrays, &c);
-    let o = Optimizer::new(arrays.clone(), &p, &n, 1, 1, c.sa.clone(), mask);
-    let opt = o.descend(Layout::make_random_centered(&arrays.keys, mask, &[], 0));
-    let mut worse = Layout::make_random_centered(&arrays.keys, mask, &[], 0);
+    let o = Optimizer::new(arrays.clone(), &p, &n, 1, 1, c.sa.clone());
+    let opt = o.descend(Layout::make_random(&[], 0));
+    let mut worse = Layout::make_random(&[], 0);
     worse.calc_scores(&arrays, &p); worse.calc_total_score(&n);
-    let r = evaluate(&arrays, &c, &[opt, worse], 0, mask);
+    let r = evaluate(&arrays, &c, &[opt, worse], 0);
     assert!(r.moved.is_empty() && r.gain.abs() < 1e-9);
     assert!(r.winner == 0 || worse.total > opt.total);
     // 다른 배열에서 시작하면 키가 움직이고 비용이 줄어듦
-    let r = evaluate(&arrays, &c, &[opt, worse], 1, mask);
+    let r = evaluate(&arrays, &c, &[opt, worse], 1);
     assert!(!r.moved.is_empty() && r.gain > 0.0);
   }
 
@@ -422,15 +405,15 @@ mod tests {
   #[test]
   fn diff_letters_counts_typing_share_and_ignores_mirroring() {
     let arrays = test_util::stats().to_arrays();
-    let base = Layout::make_random(&arrays.keys, &[], 0);
+    let base = Layout::make_random(&[], 0);
     let total: u64 = arrays.freq.iter().sum();
     let (letters, share) = diff_letters(&arrays, &base, &swapped(&base, 'e', 'q'));
     assert_eq!(letters, vec!['e', 'q']);
     let want = (arrays.freq[4] + arrays.freq[16]) as f64 * 100.0 / total as f64;
     assert!((share - want).abs() < 1e-9);
     // 좌우로 뒤집은 배열은 같은 배열
-    assert_eq!(diff_letters(&arrays, &base, &mirror_layout(&base)), (vec![], 0.0));
-    let (letters, _) = diff_letters(&arrays, &base, &mirror_layout(&swapped(&base, 'e', 'q')));
+    assert_eq!(diff_letters(&arrays, &base, &base.mirrored()), (vec![], 0.0));
+    let (letters, _) = diff_letters(&arrays, &base, &swapped(&base, 'e', 'q').mirrored());
     assert_eq!(letters, vec!['e', 'q']);
   }
 
@@ -441,7 +424,7 @@ mod tests {
   #[test]
   fn report_groups_the_same_layout_and_keeps_the_bigger_saving() {
     let arrays = test_util::stats().to_arrays();
-    let base = Layout::make_random(&arrays.keys, &[], 0);
+    let base = Layout::make_random(&[], 0);
     let near = swapped(&base, 'q', 'z'); // 드문 글자만 다름
     let far = swapped(&swapped(&base, 'e', 't'), 'a', 'o');
     let cands = [base, far];
@@ -449,7 +432,7 @@ mod tests {
     let outcomes = [
       outcome(0, -1.0, base, "", 0.0),                    // 변화 없음
       outcome(0, -1.0, near, "qz", 0.05),                 // 근처 탐색만
-      outcome(1, 0.30, mirror_layout(&near), "qz", 0.10), // 후보 [2]가 더 많이 아낌. 근처 탐색 결과는 near의 대칭
+      outcome(1, 0.30, near.mirrored(), "qz", 0.10), // 후보 [2]가 더 많이 아낌. 근처 탐색 결과는 near의 대칭
       outcome(1, 0.20, far, "aeot", 0.40),                // 근처 탐색 결과가 후보 [2]와 같은 배열
     ];
     let r = build_report(&arrays, &["one", "two"], 2, &outcomes, &cands, 0);
@@ -467,12 +450,9 @@ mod tests {
 
   #[test]
   fn dedupe_drops_mirrors() {
-    let arrays = test_util::stats().to_arrays();
-    let a = Layout::make_random(&arrays.keys, &[], 0);
-    let mut m = Layout::new();
-    m.slots = mirrored(&a);
-    for (p, &id) in m.slots.iter().enumerate() { if id < CHARS as u8 { m.pos[id as usize] = p as u8; } }
-    let b = Layout::make_random(&arrays.keys, &[], 0);
+    let a = Layout::make_random(&[], 0);
+    let m = a.mirrored();
+    let b = Layout::make_random(&[], 0);
     let kept = dedupe(vec![("a".into(), a), ("m".into(), m), ("a2".into(), a), ("b".into(), b)]);
     assert_eq!(kept.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a", "b"]);
   }

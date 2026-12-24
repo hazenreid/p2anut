@@ -133,14 +133,13 @@ impl Scoring {
   }
 }
 
-// 저장된 결과 (결과 파일이 없으면 빈 목록). 채점 기준이 있으면 그 코퍼스와 키 구성이 같은 것만 지금 설정으로 다시 채점해서
+// 저장된 결과 (결과 파일이 없으면 빈 목록). 채점 기준이 있으면 지금 설정으로 다시 채점해서
 // 정렬 (results 명령의 순서)
 fn saved_results(result_path: &Path, config: &Config, scoring: Option<&Scoring>) -> anyhow::Result<Vec<Layout>> {
   let file = result_path.join(&config.result_file);
   if !file.exists() { return Ok(Vec::new()); }
   let mut results = load_results(file.to_str().context("Invalid result file path")?)?;
   if let Some(s) = scoring {
-    results.retain(|l| l.key_count() == 27);
     for l in &mut results { s.score(l); }
     layout::sort_layouts(&mut results);
   }
@@ -154,16 +153,14 @@ fn no_results(result_path: &Path, config: &Config) -> String {
 
 // 배열 파일 읽기: 행마다 10칸씩 3행 (스페이스 키는 '_', 빈칸은 '.')
 fn read_layout(file: &str) -> anyhow::Result<Layout> {
-  Layout::parse(&fs::read_to_string(file).with_context(|| format!("reading {file}"))?).with_context(|| format!("parsing {file}"))
+  let layout = Layout::parse(&fs::read_to_string(file).with_context(|| format!("reading {file}"))?)
+    .with_context(|| format!("parsing {file}"))?;
+  anyhow::ensure!(!layout.pos.contains(&layout::EMPTY), "{file}: expected a-z and space");
+  Ok(layout)
 }
 
-// Base score files must have the full alphabet and space.
-fn layout_files(files: &[String], _s: &Scoring, _config: &Config, _tag: &str) -> anyhow::Result<Vec<(String, Layout)>> {
-  files.iter().map(|f| {
-    let l = read_layout(f)?;
-    anyhow::ensure!(l.key_count() == 27, "{f}: expected a 27-key base (run optimize or use layers-score for a complete layout)");
-    Ok((f.clone(), l))
-  }).collect()
+fn layout_files(files: &[String]) -> anyhow::Result<Vec<(String, Layout)>> {
+  files.iter().map(|f| Ok((f.clone(), read_layout(f)?))).collect()
 }
 
 fn print_results(results: &[Layout], scoring: Option<&Scoring>) {
@@ -220,7 +217,7 @@ fn cmd_score(result_path: &Path, config: &Config, files: &[String]) -> anyhow::R
   let s = Scoring::new(&english, code.as_ref(), config);
   let mut entries: Vec<(String, Layout)> = saved_results(result_path, config, Some(&s))?.into_iter().take(1)
     .map(|l| ("best saved result".to_string(), l)).collect();
-  for (f, mut l) in layout_files(files, &s, config, "Score")? {
+  for (f, mut l) in layout_files(files)? {
     s.score(&mut l);
     entries.push((f, l));
   }
@@ -239,9 +236,9 @@ fn cmd_sensitivity(result_path: &Path, config: &Config, files: &[String]) -> any
   let s = Scoring::load(result_path, config)?;
   let mut cands: Vec<(String, Layout)> = saved_results(result_path, config, Some(&s))?.into_iter().enumerate()
     .map(|(i, l)| (format!("saved #{}", i + 1), l)).collect();
-  cands.extend(layout_files(files, &s, config, "Sensitivity")?);
+  cands.extend(layout_files(files)?);
   anyhow::ensure!(!cands.is_empty(), "no layouts to check: run optimize first or pass layout files");
-  sensitivity::run(&s.arrays, config, cands, 0);
+  sensitivity::run(&s.arrays, config, cands);
   Ok(())
 }
 
@@ -254,17 +251,8 @@ fn run_optimize(result_path: &Path, config: &Config, english: &CorpusStats, rese
   }
   println!("[Base] a-z and space across all 30 keys");
   let result_file_str = result_file.to_str().context("Invalid result file path")?;
-  let base_layouts = if !reset && result_file.exists() {
-    let mut layouts = load_results(result_file_str)?;
-    let before = layouts.len();
-    layouts.retain(|l| l.key_count() == 27);
-    if layouts.len() < before {
-      println!("[Results] skipped {} saved layouts with old or different base keys", before - layouts.len());
-    }
-    for l in &mut layouts { s.score(l); }
-    layouts
-  } else { vec![] };
-  let optimizer = Optimizer::new(s.arrays.clone(), &s.precomp, &s.norm, config.elites, config.min_home_diff, config.sa.clone(), 0);
+  let base_layouts = if reset { Vec::new() } else { saved_results(result_path, config, Some(&s))? };
+  let optimizer = Optimizer::new(s.arrays.clone(), &s.precomp, &s.norm, config.elites, config.min_home_diff, config.sa.clone());
   println!("[Optimize]");
   let layouts = optimizer.run(&base_layouts, result_file_str);
   let mut combined = base_layouts;
@@ -289,13 +277,6 @@ fn cmd_run(result_path: &Path, config: &Config, reset: bool) -> anyhow::Result<(
   cmd_layers(result_path, config, &[])
 }
 
-// 심볼 레이어 최적화: 저장된 결과 N번(기본 1, results와 같은 순서) 또는 배열 파일을 베이스로
-fn cmd_symbols(result_path: &Path, config: &Config, args: &[String]) -> anyhow::Result<()> {
-  // 모르는 옵션은 그냥 넘기지 않음 (없앤 --flip을 주면 뒤집히지 않은 베이스로 돌게 되므로). --reset은 모든 명령이 받음
-  if let Some(o) = args.iter().find(|a| a.starts_with("--") && *a != "--reset") { anyhow::bail!("unknown option {o} for symbols"); }
-  cmd_layers(result_path, config, args)
-}
-
 fn layer_code(dir: &Path, config: &Config) -> anyhow::Result<code::CodeCorpus> {
   if config.code_share == 0.0 {
     return Ok(code::CodeCorpus { letters: CorpusStats::new(), symbols: CorpusStats::new() });
@@ -318,7 +299,6 @@ fn cmd_layers(result_path: &Path, config: &Config, args: &[String]) -> anyhow::R
     saved_results(result_path, config, Some(&s))?.into_iter().take(5).collect()
   } else {
     let mut base = read_layout(target)?;
-    anyhow::ensure!(base.key_count() == 27, "expected a-z and space");
     s.score(&mut base);
     vec![base]
   };
@@ -366,10 +346,8 @@ fn main() -> anyhow::Result<()> {
     Some("score")    => cmd_score(result_path, &config, &args[3..].iter().filter(|a| *a != "--reset").cloned().collect::<Vec<_>>()),
     Some("sensitivity") => cmd_sensitivity(result_path, &config, &args[3..].iter().filter(|a| *a != "--reset").cloned().collect::<Vec<_>>()),
     Some("analyze-code") => code::build_corpus(result_path, &config).map(|_| ()),
-    Some("layers") => cmd_layers(result_path, &config, &args[3..]),
-    Some("layers-score") => cmd_layers_score(result_path, &config, &args[3..]),
-    Some("symbols") => cmd_symbols(result_path, &config, &args[3..]),
-    Some("symbols-score") => cmd_layers_score(result_path, &config, &args[3..]),
+    Some("layers" | "symbols") => cmd_layers(result_path, &config, &args[3..]),
+    Some("layers-score" | "symbols-score") => cmd_layers_score(result_path, &config, &args[3..]),
     _ => {
       eprintln!("Usage: {} <result_path> {USAGE}", args[0]);
       std::process::exit(1);
@@ -407,32 +385,24 @@ mod tests {
     let s = super::Scoring::new(&crate::test_util::stats(), None, &config);
     // 결과 파일이 없으면 빈 목록
     assert!(super::saved_results(&dir, &config, Some(&s)).unwrap().is_empty());
-    // 무작위 배열 5개와, 키 구성이 다른 배열 하나 (스페이스 키를 뺀 것)
-    let mut ls: Vec<Layout> = (0..5).map(|_| Layout::make_random(&s.arrays.keys, &[], 0)).collect();
-    let mut odd = ls[0];
-    odd.slots[odd.pos[crate::SPACE_ID as usize] as usize] = layout::EMPTY;
-    odd.pos[crate::SPACE_ID as usize] = layout::EMPTY;
-    ls.push(odd);
+    let ls: Vec<Layout> = (0..5).map(|_| Layout::make_random(&[], 0)).collect();
     layout::save_results(&ls, dir.join(&config.result_file).to_str().unwrap()).unwrap();
-    // 채점 기준이 없으면 파일 그대로 (스페이스가 왼손에 있는 배열만 좌우를 뒤집음)
     let slots = |v: &[Layout]| v.iter().map(|l| l.slots).collect::<Vec<_>>();
-    let right: Vec<Layout> = ls.iter().map(Layout::space_right).collect();
-    assert_eq!(slots(&super::saved_results(&dir, &config, None).unwrap()), slots(&right));
-    // 있으면 키 구성이 같은 것만 지금 설정으로 다시 채점해서 높은 점수부터
+    assert_eq!(slots(&super::saved_results(&dir, &config, None).unwrap()), slots(&ls));
     let sorted = super::saved_results(&dir, &config, Some(&s)).unwrap();
     assert_eq!(sorted.len(), 5);
     for l in &sorted { let mut again = *l; s.score(&mut again); assert_eq!(again.total, l.total); }
     assert!(sorted.windows(2).all(|w| w[0].total >= w[1].total));
-    assert!(sorted.iter().all(|l| right[..5].iter().any(|o| o.slots == l.slots)));
+    assert!(sorted.iter().all(|l| ls.iter().any(|o| o.slots == l.slots)));
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
-  fn symbols_refuses_unknown_options() {
+  fn layers_refuses_unknown_options() {
     let config = crate::config::load_config(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"))).unwrap();
     let dir = std::env::temp_dir().join(format!("p2anut-symopt-{}", std::process::id()));
-    let err = super::cmd_symbols(&dir, &config, &["1".to_string(), "--flip".to_string()]).unwrap_err().to_string();
-    assert!(err.contains("unknown option --flip"), "{err}");
+    let err = super::cmd_layers(&dir, &config, &["1".to_string(), "--flip".to_string()]).unwrap_err().to_string();
+    assert!(err.contains("usage:"), "{err}");
     assert!(!dir.exists());
   }
 

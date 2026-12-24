@@ -60,11 +60,10 @@ impl Layout {
     }
   }
 
-  pub fn make_random(keys: &[char], excluded_homes: &[u32], min_diff: u32) -> Self {
+  pub fn make_random(excluded_homes: &[u32], min_diff: u32) -> Self {
     const SLOTS: usize = ROWS * COLS;
-    let nk = keys.len();
     let mut items = [EMPTY; SLOTS];
-    for (i, item) in items.iter_mut().take(nk).enumerate() { *item = i as u8; }
+    for (i, item) in items.iter_mut().take(CHARS).enumerate() { *item = i as u8; }
     loop {
       for i in (1..SLOTS).rev() { let j = fastrand::usize(..=i); items.swap(i, j); }
       let mut layout = Layout::new();
@@ -76,35 +75,6 @@ impl Layout {
       if is_home_distinct(h, excluded_homes, min_diff) {
         return layout;
       }
-    }
-  }
-
-  // center_mask 글자가 모두 가운데 두 열에 있고, 그 밖의 글자는 가운데에 없는지 (0 = 제약 없음)
-  pub fn center_ok(&self, center_mask: u32) -> bool {
-    center_mask == 0 || self.slots.iter().enumerate().all(|(p, &id)| {
-      id >= CHARS as u8 || is_center_slot(p) == (center_mask >> id & 1 == 1)
-    })
-  }
-
-  // make_random과 같지만 center_mask 글자는 가운데 칸에, 나머지는 바깥 칸에만 무작위 배치
-  pub fn make_random_centered(keys: &[char], center_mask: u32, excluded_homes: &[u32], min_diff: u32) -> Self {
-    if center_mask == 0 { return Self::make_random(keys, excluded_homes, min_diff); }
-    let (inner, outer): (Vec<usize>, Vec<usize>) = (0..ROWS * COLS).partition(|&p| is_center_slot(p));
-    loop {
-      let mut layout = Layout::new();
-      let mut ins: Vec<u8> = vec![EMPTY; inner.len()];
-      let mut outs: Vec<u8> = vec![EMPTY; outer.len()];
-      let (mut ni, mut no) = (0, 0);
-      for i in 0..keys.len() as u8 {
-        if center_mask >> i & 1 == 1 { ins[ni] = i; ni += 1; } else { outs[no] = i; no += 1; }
-      }
-      fastrand::shuffle(&mut ins);
-      fastrand::shuffle(&mut outs);
-      for (&p, &id) in inner.iter().zip(&ins).chain(outer.iter().zip(&outs)) {
-        layout.slots[p] = id;
-        if id < CHARS as u8 { layout.pos[id as usize] = p as u8; }
-      }
-      if is_home_distinct(home_row_keys(&layout), excluded_homes, min_diff) { return layout; }
     }
   }
 
@@ -238,6 +208,7 @@ impl Layout {
     if p != EMPTY && (p as usize % COLS) < COLS / 2 { self.mirrored() } else { *self }
   }
 
+  #[cfg(test)]
   pub fn key_count(&self) -> usize {
     self.slots.iter().filter(|&&id| id < CHARS as u8).count()
   }
@@ -397,11 +368,18 @@ pub fn save_results(layouts: &[Layout], path: &str) -> anyhow::Result<()> {
   Ok(())
 }
 
-// 저장된 결과. 스페이스가 왼손에 있는 배열(예전 결과)은 좌우를 뒤집어서 (space_right)
+// 저장된 27키 배열의 양방향 인덱스를 채점 전에 검증한다.
 pub fn load_results(path: &str) -> anyhow::Result<Vec<Layout>> {
+  use anyhow::Context;
   let bytes = std::fs::read(path)?;
-  let layouts: Vec<Layout> = bincode::deserialize(&bytes)?;
-  Ok(layouts.iter().map(Layout::space_right).collect())
+  let layouts: Vec<Layout> = bincode::deserialize(&bytes)
+    .with_context(|| format!("invalid results at {path}, run optimize --reset"))?;
+  for (i, l) in layouts.iter().enumerate() {
+    let valid = l.pos.iter().enumerate().all(|(id, &p)| l.slots.get(p as usize) == Some(&(id as u8)))
+      && l.slots.iter().enumerate().all(|(p, &id)| id == EMPTY || l.pos.get(id as usize) == Some(&(p as u8)));
+    anyhow::ensure!(valid, "{path}: invalid 27-key result #{}, run optimize --reset", i+1);
+  }
+  Ok(layouts)
 }
 
 // 총점 기준: [costs]의 대표 사건 비용을 환산한 배율과 손 비율 감점
@@ -559,7 +537,7 @@ mod tests {
     let arrays = stats.to_arrays();
     let (precomp, norm) = test_util::precomp_norm(&stats);
     let layouts: Vec<Layout> = (0..50).map(|_| {
-      let mut l = Layout::make_random(&arrays.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&arrays, &precomp); l.calc_total_score(&norm); l
     }).collect();
     let kept = sort_unique_layouts(layouts, 10, &[], 3);
@@ -576,7 +554,7 @@ mod tests {
     let (precomp, norm) = test_util::precomp_norm_for(&g);
     let mut seen = [false; 2];
     for _ in 0..40 {
-      let mut l = Layout::make_random(&g.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&g, &precomp);
       l.calc_total_score(&norm);
       let left = (l.pos[crate::SPACE_ID as usize] as usize % COLS) < COLS / 2;
@@ -624,7 +602,7 @@ mod tests {
     assert!((abs_weights(&g, &precomp, &crate::config::Costs::default()).per_letter * letters as f64 - 1.0).abs() < 1e-12);
     let cost = |l: &Layout| { let c = norm.cost_breakdown(&l.score); c.effort + c.sfb + c.scissors + c.rolling };
     for _ in 0..20 {
-      let mut l = Layout::make_random(&g.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&g, &precomp);
       let space = l.space_cost(&g, &precomp, &norm);
       // 스페이스를 빼면 그 몫만큼 줄어듦
@@ -690,7 +668,7 @@ mod tests {
     let (precomp, _) = test_util::precomp_norm_for(&arrays);
     let norm = init_score_norm(&arrays, &precomp, &crate::config::Costs::default(), crate::score::HandRule::default());
     let mut ls: Vec<Layout> = (0..120).map(|_| {
-      let mut l = Layout::make_random(&arrays.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&arrays, &precomp); l.calc_total_score(&norm); l
     }).filter(|l| l.total > PENALTY_SCORE).collect();
     sort_layouts(&mut ls);
@@ -708,7 +686,7 @@ mod tests {
     let (precomp, norm) = test_util::precomp_norm_soft_hand(&arrays);
     let (mut soft_seen, mut hard_seen) = (false, false);
     for _ in 0..3000 {
-      let mut l = Layout::make_random(&arrays.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&arrays, &precomp); l.calc_total_score(&norm);
       let share = l.left_usage.min(l.right_usage) as f64 / (l.left_usage + l.right_usage) as f64;
       let hand = norm.hand_cost(l.left_usage, l.right_usage);
@@ -737,15 +715,19 @@ mod tests {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("result.bin");
     let path = path.to_str().unwrap();
-    let ls = vec![Layout::make_random(&test_util::stats().to_arrays().keys, &[], 0); 2];
+    let ls = vec![Layout::make_random(&[], 0); 2];
     save_results(&ls, path).unwrap();
     save_results(&ls[..1], path).unwrap();
     assert_eq!(load_results(path).unwrap().len(), 1);
     assert!(!std::path::Path::new(&format!("{path}.tmp")).exists());
-    // 스페이스가 왼손에 있던 결과는 읽을 때 좌우를 뒤집음
+    // 읽을 때 키 위치를 바꾸지 않는다.
     let left = Layout::parse("_blyx.foup\nmanijzreht\ncgkdq.s.vw\n").unwrap();
     save_results(&[left], path).unwrap();
-    assert_eq!(load_results(path).unwrap()[0].slots, left.mirrored().slots);
+    assert_eq!(load_results(path).unwrap()[0].slots, left.slots);
+    let mut broken = left;
+    broken.pos[0] = EMPTY;
+    save_results(&[broken], path).unwrap();
+    assert!(load_results(path).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -756,7 +738,7 @@ mod tests {
     let (precomp, norm) = test_util::precomp_norm(&stats);
     let (mut checked, mut sides) = (0, [false; 2]);
     for _ in 0..1000 {
-      let mut l = Layout::make_random(&arrays.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&arrays, &precomp); l.calc_total_score(&norm);
       let share = l.left_usage as f32 / (l.left_usage + l.right_usage) as f32;
       // 양손 대칭 제약: 어느 쪽이든 45% 미만이면 페널티

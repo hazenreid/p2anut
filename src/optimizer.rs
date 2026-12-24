@@ -1,19 +1,9 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, clippy::cast_lossless)]
 use rayon::prelude::*;
 use crate::corpus::CorpusArrays;
-use crate::layout::{Layout, ROWS, COLS, EMPTY, CHARS, PENALTY_SCORE, sort_layouts, sort_unique_layouts, save_results, home_row_keys, is_home_distinct, is_center_slot};
+use crate::layout::{Layout, ROWS, COLS, EMPTY, CHARS, PENALTY_SCORE, sort_layouts, sort_unique_layouts, save_results, home_row_keys, is_home_distinct};
 use crate::precomp::Precomp;
 use crate::score::{cost_per_100, Score, ScoreNorm};
-
-const ALL_POSITIONS: [(usize, usize); ROWS * COLS] = {
-  let mut arr = [(0usize, 0usize); ROWS * COLS];
-  let mut i = 0;
-  while i < ROWS * COLS {
-    arr[i] = (i / COLS, i % COLS);
-    i += 1;
-  }
-  arr
-};
 
 // 온도가 초기값의 이 비율 아래로 식기 전에는 Phase 1.5(전수 3-cycle, 8120회 평가)를 생략.
 // 고온에서는 악화 수락 → 회복이 잦아 매번 전수 탐색하면 시간 대부분을 여기 씀 (벤치마크상 약 4배 차이)
@@ -96,22 +86,11 @@ pub struct Optimizer<'a> {
   elites_len: usize,
   min_home_diff: u32,
   sa_params: crate::config::SaParams,
-  // center_rare로 고른 글자 비트마스크 (0 = 제약 없음). 제약이 있으면 가운데 두 열과 나머지 칸 사이에서는 글자를 옮기지 않음
-  center_mask: u32,
 }
 
 impl<'a> Optimizer<'a> {
-  pub fn new(corpus_arrays: CorpusArrays, precomp: &'a Precomp, norm: &'a ScoreNorm, elites_len: usize, min_home_diff: u32, sa_params: crate::config::SaParams, center_mask: u32) -> Self {
-    Self { corpus_arrays, precomp, norm, elites_len, min_home_diff, sa_params, center_mask }
-  }
-
-  // 이동에 쓰는 칸들이 모두 같은 구역(센터/바깥)인지. 제약이 없으면 항상 true
-  fn same_zone(&self, ps: &[usize]) -> bool {
-    self.center_mask == 0 || ps.iter().all(|&p| is_center_slot(p) == is_center_slot(ps[0]))
-  }
-
-  fn random_position(&self) -> usize {
-    fastrand::usize(..ROWS * COLS)
+  pub fn new(corpus_arrays: CorpusArrays, precomp: &'a Precomp, norm: &'a ScoreNorm, elites_len: usize, min_home_diff: u32, sa_params: crate::config::SaParams) -> Self {
+    Self { corpus_arrays, precomp, norm, elites_len, min_home_diff, sa_params }
   }
 
   // 엘리트를 하나씩 찾음. 앞서 찾은 엘리트와 홈행이 min_home_diff 이상 다른 배열만. seeds: 저장된 이전 결과 (엘리트마다 첫 시작점으로 씀)
@@ -143,7 +122,7 @@ impl<'a> Optimizer<'a> {
   // 각 엘리트는 첫 유효 배치에서 기준을 세운다. 이전 결과는 첫 시작점으로 쓴다.
   fn find_one(&self, elite_idx: usize, total_elites: usize, excluded_homes: &[u32], seed: Option<Layout>, start: std::time::Instant) -> (Layout, BatchProgress<i64>) {
     let p = &self.sa_params;
-    let seed = seed.filter(|s| s.key_count() == 27 && s.center_ok(self.center_mask) && is_home_distinct(home_row_keys(s), excluded_homes, self.min_home_diff));
+    let seed = seed.filter(|s| is_home_distinct(home_row_keys(s), excluded_homes, self.min_home_diff));
     let mut best: Option<Layout> = None;
     let mut progress = BatchProgress::default();
     loop {
@@ -202,7 +181,6 @@ impl<'a> Optimizer<'a> {
           let mut pairs = PAIR_LIST;
           for i in (1..pairs.len()).rev() { pairs.swap(i, fastrand::usize(..=i)); }
           for &(p1, p2) in &pairs {
-            if !self.same_zone(&[p1, p2]) { continue; }
             let candidate = self.swap2_delta(&cur, p1, p2, &mut ws);
             if candidate.total > cur.total && allowed(&candidate) {
               cur = candidate;
@@ -220,7 +198,6 @@ impl<'a> Optimizer<'a> {
           for i in 0..ROWS * COLS {
             for j in i + 1..ROWS * COLS {
               for k in j + 1..ROWS * COLS {
-                if !self.same_zone(&[i, j, k]) { continue; }
                 for &left in &[true, false] {
                   let cand = self.swap3_cycle_delta(&cur, i, j, k, left, &mut ws);
                   if cand.total > cur.total + best_delta && allowed(&cand) {
@@ -282,7 +259,7 @@ impl<'a> Optimizer<'a> {
   }
 
   // 무작위 없는 근처 탐색 (민감도 점검용): 두 키 맞바꾸기를 전부 보고 가장 좋은 것을 적용, 더 좋아지는 게 없으면
-  // 세 키 돌리기를 전부 보고 가장 좋은 것을 적용. 둘 다 없을 때까지 반복. center_rare 구역과 손 비율 규칙은 지킴
+  // 세 키 돌리기를 전부 보고 가장 좋은 것을 적용. 둘 다 없을 때까지 반복. 손 비율 규칙은 지킴
   pub fn descend(&self, mut cur: Layout) -> Layout {
     const MAX_STEPS: usize = 1000; // 안전장치 (매 단계 점수가 올라야 하므로 실제로는 훨씬 전에 멈춤)
     const N: usize = ROWS * COLS;
@@ -292,13 +269,11 @@ impl<'a> Optimizer<'a> {
     for _ in 0..MAX_STEPS {
       let mut best = cur;
       for &(p1, p2) in &PAIR_LIST {
-        if !self.same_zone(&[p1, p2]) { continue; }
         let cand = self.swap2_delta(&cur, p1, p2, &mut ws);
         if cand.total > best.total { best = cand; }
       }
       if best.total == cur.total {
         for i in 0..N { for j in i + 1..N { for k in j + 1..N {
-          if !self.same_zone(&[i, j, k]) { continue; }
           for left in [true, false] {
             let cand = self.swap3_cycle_delta(&cur, i, j, k, left, &mut ws);
             if cand.total > best.total { best = cand; }
@@ -314,9 +289,9 @@ impl<'a> Optimizer<'a> {
   }
 
   fn random_cycle3(&self, cur: &Layout, ws: &mut SaWorkspace) -> Layout {
-    let p1 = self.random_position();
-    let p2 = loop { let p = fastrand::usize(..ROWS * COLS); if p != p1 && self.same_zone(&[p1, p]) { break p; } };
-    let p3 = loop { let p = fastrand::usize(..ROWS * COLS); if p != p1 && p != p2 && self.same_zone(&[p1, p]) { break p; } };
+    let p1 = fastrand::usize(..ROWS * COLS);
+    let p2 = loop { let p = fastrand::usize(..ROWS * COLS); if p != p1 { break p; } };
+    let p3 = loop { let p = fastrand::usize(..ROWS * COLS); if p != p1 && p != p2 { break p; } };
     self.swap3_cycle_delta(cur, p1, p2, p3, fastrand::bool(), ws)
   }
 
@@ -546,28 +521,15 @@ impl<'a> Optimizer<'a> {
   // 무작위로 고른 k칸의 내용을 무작위 순열로 재배치 (전수 탐색 아님 — 수락 여부는 SA가 판단)
   #[allow(clippy::many_single_char_names, clippy::too_many_lines, clippy::similar_names)]
   fn random_permute_k(&self, base: &Layout, k: usize, ws: &mut SaWorkspace) -> Layout {
-    // 제약이 있으면 첫 칸과 같은 구역(센터 6칸 또는 바깥 24칸) 안에서만 고름
-    let first = self.random_position();
-    let mut pool = ALL_POSITIONS;
-    let mut pool_len = 0;
-    for &(r, c) in &ALL_POSITIONS {
-      if self.same_zone(&[first, r * COLS + c]) { pool[pool_len] = (r, c); pool_len += 1; }
-    }
-    let mut coords = [(0usize, 0usize); 16];
-    let mut remaining = pool_len;
-    for coord in coords.iter_mut().take(k) {
-      let j = fastrand::usize(..remaining);
-      *coord = pool[j];
-      pool[j] = pool[remaining - 1];
-      remaining -= 1;
-    }
-
+    let mut pool: [usize; ROWS * COLS] = std::array::from_fn(|i| i);
     let mut values = [EMPTY; 16];
     let mut swap_pos = [0usize; 16];
-    for (i, coord) in coords.iter().enumerate().take(k) {
-      let p = coord.0 * COLS + coord.1;
-      swap_pos[i] = p;
-      values[i] = base.slots[p];
+    for i in 0..k {
+      let remaining = pool.len() - i;
+      let j = fastrand::usize(..remaining);
+      swap_pos[i] = pool[j];
+      values[i] = base.slots[pool[j]];
+      pool[j] = pool[remaining - 1];
     }
 
     // 고른 칸이 전부 같은 값(빈칸)이면 바꿀 게 없음
@@ -704,7 +666,7 @@ impl<'a> Optimizer<'a> {
 
   fn make_scored_excl(&self, excluded_homes: &[u32]) -> Layout {
     loop {
-      let mut l = Layout::make_random_centered(&self.corpus_arrays.keys, self.center_mask, excluded_homes, self.min_home_diff);
+      let mut l = Layout::make_random(excluded_homes, self.min_home_diff);
       l.calc_scores(&self.corpus_arrays, self.precomp);
       l.calc_total_score(self.norm);
       if l.total > PENALTY_SCORE { return l; }
@@ -736,18 +698,14 @@ mod tests {
     let arrays = test_util::stats().to_arrays();
     let c = crate::config::load_config(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"))).unwrap();
     let (p,n) = crate::layout::scoring(&arrays, &c);
-    let o = Optimizer::new(arrays.clone(), &p, &n, 1, 0, c.sa.clone(), 0);
-    assert!(o.same_zone(&[0, 4, 5]));
-    assert!(o.same_zone(&[0, 9]));
-    let mut l = Layout::make_random(&arrays.keys, &[], 0);
+    let o = Optimizer::new(arrays.clone(), &p, &n, 1, 0, c.sa.clone());
+    let mut l = Layout::make_random(&[], 0);
     l.calc_scores(&arrays, &p); l.calc_total_score(&n);
     let mut ws = SaWorkspace::new(&o.corpus_arrays);
     for &(a,b) in &PAIR_LIST {
-      if o.same_zone(&[a,b]) {
-        let next = o.swap2_delta(&l,a,b,&mut ws);
-        assert_eq!(next.key_count(), 27);
-        if next.total > PENALTY_SCORE { assert_matches_full_recompute(&next,&arrays,&p,&n); }
-      }
+      let next = o.swap2_delta(&l,a,b,&mut ws);
+      assert_eq!(next.key_count(), CHARS);
+      if next.total > PENALTY_SCORE { assert_matches_full_recompute(&next,&arrays,&p,&n); }
     }
   }
 
@@ -760,7 +718,7 @@ mod tests {
   fn check_delta_moves(soft_hand: bool) {
     let arrays = test_util::stats().to_arrays();
     let (precomp, norm) = if soft_hand { test_util::precomp_norm_soft_hand(&arrays) } else { test_util::precomp_norm_for(&arrays) };
-    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa(), 0);
+    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa());
     let mut ws = SaWorkspace::new(&o.corpus_arrays);
     let mut cur = o.make_scored_excl(&[]);
     let mut checked = 0;
@@ -784,45 +742,20 @@ mod tests {
   }
 
   #[test]
-  fn center_rare_constraint_holds() {
-    let arrays = test_util::stats().to_arrays();
-    let (precomp, norm) = test_util::precomp_norm_for(&arrays);
-    let mask = arrays.rare_mask(4);
-    assert_eq!(mask.count_ones(), 4);
-    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa(), mask);
-    let mut ws = SaWorkspace::new(&o.corpus_arrays);
-    let mut cur = o.make_scored_excl(&[]);
-    assert!(cur.center_ok(mask));
-    for _ in 0..2000 {
-      let cand = if fastrand::bool() { o.random_cycle3(&cur, &mut ws) } else { o.random_permute_k(&cur, 4 + fastrand::usize(..2), &mut ws) };
-      assert!(cand.center_ok(mask));
-      if cand.total > PENALTY_SCORE { assert_matches_full_recompute(&cand, &o.corpus_arrays, &precomp, &norm); cur = cand; }
-    }
-    let a = o.optimize_sa(o.make_scored_excl(&[]), &[]);
-    let b = o.optimize_sa(o.make_scored_excl(&[]), &[]);
-    assert!(a.center_ok(mask) && b.center_ok(mask) && a.total > PENALTY_SCORE);
-    // 센터에는 제약 글자만: 4글자 + 빈칸 2개
-    let n_center = (0..ROWS * COLS).filter(|&p| is_center_slot(p) && a.slots[p] < CHARS as u8).count();
-    assert_eq!(n_center, 4);
-  }
-
-  #[test]
   fn descend_reaches_a_deterministic_local_optimum() {
     let arrays = test_util::stats().to_arrays();
     let (precomp, norm) = test_util::precomp_norm_soft_hand(&arrays);
-    let mask = arrays.rare_mask(4);
-    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa(), mask);
+    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa());
     let mut ws = SaWorkspace::new(&o.corpus_arrays);
     for _ in 0..3 {
       let start = o.make_scored_excl(&[]);
       let out = o.descend(start);
       assert!(out.total >= start.total);
-      assert!(out.center_ok(mask));
       assert_matches_full_recompute(&out, &o.corpus_arrays, &precomp, &norm);
       assert!(o.descend(start).slots == out.slots, "same start must give the same result");
       // 어떤 두 키 맞바꾸기도 더 좋아지지 않음
       for &(p1, p2) in &PAIR_LIST {
-        if o.same_zone(&[p1, p2]) { assert!(o.swap2_delta(&out, p1, p2, &mut ws).total <= out.total); }
+        assert!(o.swap2_delta(&out, p1, p2, &mut ws).total <= out.total);
       }
     }
   }
@@ -831,7 +764,7 @@ mod tests {
   fn sa_improves_and_repairs_penalized_layouts() {
     let stats = test_util::stats();
     let (precomp, norm) = test_util::precomp_norm(&stats);
-    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 1, 1, test_util::sa(), 0);
+    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 1, 1, test_util::sa());
     let start = o.make_scored_excl(&[]);
     let out = o.optimize_sa(start, &[]);
     assert!(out.total >= start.total);
@@ -839,7 +772,7 @@ mod tests {
     // 제약을 조금 벗어난 배열(한 손 55~62%)은 SA가 고쳐야 함.
     // 훨씬 치우친 배열은 단일 이동으로 못 고칠 수 있어 find_one에서 버림
     let pen = loop {
-      let mut l = Layout::make_random(&o.corpus_arrays.keys, &[], 0);
+      let mut l = Layout::make_random(&[], 0);
       l.calc_scores(&o.corpus_arrays, &precomp);
       let share = l.left_usage as f64 / (l.left_usage + l.right_usage) as f64;
       if l.total <= PENALTY_SCORE && (0.38..0.62).contains(&share) { break l; }
@@ -851,7 +784,7 @@ mod tests {
   fn sa_places_the_space_key_with_the_letters() {
     let arrays = test_util::stats().to_arrays();
     let (precomp, norm) = test_util::precomp_norm_for(&arrays);
-    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa(), 0);
+    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, test_util::sa());
     let a = o.optimize_sa(o.make_scored_excl(&[]), &[]);
     let b = o.optimize_sa(o.make_scored_excl(&[]), &[]);
     for l in [a, b] {
@@ -866,7 +799,7 @@ mod tests {
   fn sa_stays_away_from_excluded_homes() {
     let stats = test_util::stats();
     let (precomp, norm) = test_util::precomp_norm(&stats);
-    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 1, 3, test_util::sa(), 0);
+    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 1, 3, test_util::sa());
     for _ in 0..5 {
       let start = o.make_scored_excl(&[]);
       // 제외 없이 찾은 결과의 홈행을 막고 같은 시작점에서 다시 돌리면, 그 홈행과 3글자 이상 달라야 함
@@ -884,7 +817,7 @@ mod tests {
     let stats = test_util::stats();
     fastrand::seed(7); // 정규화 표본도 고정해야 실행(프로세스)마다 같은 목적함수가 됨
     let (precomp, norm) = test_util::precomp_norm(&stats);
-    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 1, 2, test_util::sa(), 0);
+    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 1, 2, test_util::sa());
     let path = std::env::temp_dir().join(format!("p2anut_seed_{}.bin", std::process::id()));
     let run = |seed: u64| {
       fastrand::seed(seed);
@@ -902,7 +835,7 @@ mod tests {
   fn elites_respect_min_home_diff() {
     let stats = test_util::stats();
     let (precomp, norm) = test_util::precomp_norm(&stats);
-    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 3, 2, test_util::sa(), 0);
+    let o = Optimizer::new(stats.to_arrays(), &precomp, &norm, 3, 2, test_util::sa());
     let path = std::env::temp_dir().join(format!("p2anut_test_{}.bin", std::process::id()));
     let elites = o.run(&[], path.to_str().unwrap());
     let _ = std::fs::remove_file(&path);
@@ -949,7 +882,7 @@ mod tests {
     let arrays = test_util::stats().to_arrays();
     let (precomp, norm) = test_util::precomp_norm_for(&arrays);
     let sa = crate::config::SaParams { starts_per_batch: 2, stale_batches: 1, max_starts: 16, ..test_util::sa() };
-    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, sa, 0);
+    let o = Optimizer::new(arrays, &precomp, &norm, 1, 1, sa);
     let (best, t) = o.find_one(1, 1, &[], None, std::time::Instant::now());
     assert!(t.starts >= 4 && (t.stale == 1 || t.starts == 16));
     assert_eq!(t.previous, Some(best.total));
@@ -958,7 +891,7 @@ mod tests {
     assert!(again.total >= best.total);
     // 연속 미개선 조건보다 먼저 상한에 닿으면 멈춤
     let sa = crate::config::SaParams { starts_per_batch: 4, stale_batches: 1000, max_starts: 12, ..test_util::sa() };
-    let o = Optimizer::new(test_util::stats().to_arrays(), &precomp, &norm, 1, 1, sa, 0);
+    let o = Optimizer::new(test_util::stats().to_arrays(), &precomp, &norm, 1, 1, sa);
     let (_, t) = o.find_one(1, 1, &[], None, std::time::Instant::now());
     assert_eq!(t.starts, 12);
   }

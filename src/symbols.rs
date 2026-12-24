@@ -703,23 +703,21 @@ impl<'a> Problem<'a> {
   }
 }
 
-// 기호 배치 파일 읽기: 칸 10개짜리 줄만 행으로 봄 (나머지 줄은 제목 등으로 무시). BASE가 먼저이며 이전 심볼 우선 파일도 지원
-// (글자, ␣ = 스페이스, · = 빈칸, 기호 = 베이스 빈칸에 둔 기호). 돌려주는 것: 베이스 배열과 기호마다 (위치, 심볼 레이어인지)
+// layers.txt의 BASE와 RAISE를 출력 순서대로 읽는다.
 pub fn parse_text(text: &str) -> anyhow::Result<(Layout, [(u8, bool); NSYM])> {
-  // 한 글자짜리 토큰만 칸으로 (여러 글자 토큰이 있는 줄은 제목으로 봄)
-  let one_char = |t: &str| { let mut c = t.chars(); match (c.next(), c.next()) { (Some(ch), None) => Some(ch), _ => None } };
-  let mut rows: Vec<Vec<char>> = text.lines()
-    .map(|l| l.split_whitespace().map(one_char).collect::<Vec<Option<char>>>())
-    .filter(|r| r.len() == COLS && r.iter().all(Option::is_some))
-    .map(|r| r.into_iter().flatten().collect())
-    .collect();
-  anyhow::ensure!(rows.len() == 2 * ROWS, "expected {} rows of {COLS} keys (BASE and RAISE), found {}", 2 * ROWS, rows.len());
-  if text.trim_start().lines().next().is_some_and(|l| l.trim() == "BASE") { rows.rotate_left(ROWS); }
+  let lines: Vec<_> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+  anyhow::ensure!(lines.len() == 2*(ROWS+1) && lines[0] == "BASE" && lines[ROWS+1] == "RAISE",
+    "expected BASE then RAISE with {ROWS} rows each");
+  let rows = lines[1..=ROWS].iter().chain(&lines[ROWS+2..]);
   let mut placed: [Option<(u8, bool)>; NSYM] = [None; NSYM];
   let mut base_text = String::new();
-  for (r, row) in rows.iter().enumerate() {
-    let sym_layer = r < ROWS;
-    for (c, &ch) in row.iter().enumerate() {
+  for (r, row) in rows.enumerate() {
+    let sym_layer = r >= ROWS;
+    anyhow::ensure!(row.split_whitespace().count() == COLS, "expected {COLS} keys in row {}", r+1);
+    for (c, token) in row.split_whitespace().enumerate() {
+      let mut chars = token.chars();
+      let ch = chars.next().expect("nonempty token");
+      anyhow::ensure!(chars.next().is_none(), "expected one character per key, found {token:?}");
       let pos = ((r % ROWS) * COLS + c) as u8;
       if let Some(i) = keycorpus::sym_index(ch) {
         anyhow::ensure!(placed[i].is_none(), "symbol {ch:?} appears more than once");
@@ -743,7 +741,7 @@ pub fn parse_text(text: &str) -> anyhow::Result<(Layout, [(u8, bool); NSYM])> {
   let missing: String = (0..NSYM).filter(|&i| placed[i].is_none()).map(|i| keycorpus::key_char(FIRST_SYM + i as u8)).collect();
   anyhow::ensure!(missing.is_empty(), "symbols missing from the file: {missing}");
   let base = Layout::parse(&base_text)?;
-  anyhow::ensure!(base.key_count() == 27, "the base layer must hold a-z and ␣");
+  anyhow::ensure!(!base.pos.contains(&EMPTY), "the base layer must hold a-z and ␣");
   Ok((base, placed.map(|p| p.expect("checked above"))))
 }
 
@@ -898,12 +896,14 @@ mod tests {
     let p = Problem::new(&t, &g, &base, &c.symbols).unwrap();
     // 대괄호만 다른 열에 둠.
     let text = r#"
- ? < > ' @   \ = - / *
- ! ( ) " +   ` . , _ |
- # { } ; %   $ [ ] : &
+BASE
  p l o u ^   q b d f k
  c t h e ~   x ␣ s n r
  w g j a ·   z i v m y
+RAISE
+ ? < > ' @   \ = - / *
+ ! ( ) " +   ` . , _ |
+ # { } ; %   $ [ ] : &
 "#;
     let (_, placed) = parse_text(text).unwrap();
     let st = p.state_of(&placed).unwrap();
@@ -985,6 +985,8 @@ mod tests {
     let dup = text.replacen(EMPTY_TOKEN, "(", 1);
     assert!(parse_text(&dup).is_err());
     let lines: Vec<&str> = text.lines().collect();
+    let reversed = [&lines[4..], &lines[..4]].concat().join("\n");
+    assert!(parse_text(&reversed).is_err());
     assert!(parse_text(&lines[..4].join("\n")).is_err());
   }
 }

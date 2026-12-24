@@ -84,7 +84,7 @@ mod tests {
     english.save(dir.join(&config.corpus_file).to_str().unwrap(), crate::dump::PARSER_VERSION).unwrap();
     let scoring = crate::Scoring::new(&english, None, &config);
     fastrand::seed(47);
-    let bases: Vec<_> = (0..5).map(|_| Layout::make_random(&scoring.arrays.keys, &[], 0)).collect();
+    let bases: Vec<_> = (0..5).map(|_| Layout::make_random(&[], 0)).collect();
     crate::layout::save_results(&bases, dir.join(&config.result_file).to_str().unwrap()).unwrap();
     let ranked = crate::saved_results(&dir, &config, Some(&scoring)).unwrap();
     let file = dir.join("layers.txt");

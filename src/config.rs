@@ -11,7 +11,6 @@ pub struct Weights {
   pub outroll: f32,
   #[serde(default = "default_long_sfb")]
   pub two_row_sfb: f32,
-  // 예전의 redirect 배율은 [costs]의 redirect로 옮김 (설정 파일에 남아 있어도 무시됨)
   // 검지 없는 리다이렉트(나쁜 리다이렉트) 배율. [costs]의 redirect에 곱함. 1(기본) = 구분 없음
   #[serde(default = "default_one")]
   pub bad_redirect: f32,
@@ -202,8 +201,6 @@ pub struct Config {
   pub result_file: String,
   pub elites: usize,
   // 각 손이 맡아야 할 최소 입력 비율. 이 위면 감점 없음, 아래면 hand_penalty로 감점 (hand_hard_limit 아래는 실격).
-  // 예전 이름 min_left_usage(왼손 하한만)도 받지만 이제 양손에 적용됨
-  #[serde(alias = "min_left_usage")]
   pub min_hand_usage: f32,
   // 이 비율보다 적게 치는 손이 있으면 실격. 없으면 min_hand_usage와 같음 (예전 동작: 기준 아래는 바로 실격)
   #[serde(default)]
@@ -250,15 +247,12 @@ pub struct Config {
   pub bigram_coverage: f64,
   #[serde(default = "default_trigram_coverage")]
   pub trigram_coverage: f64,
-  // 예전 설정의 space_key는 없어짐: 스페이스는 항상 배열의 한 칸(27번째 키). 설정에 남아 있어도 무시됨
   pub weights: Weights,
-  // 예전 설정의 score_normalization, [rates]는 더 이상 쓰지 않으며 남아 있어도 무시됨
   #[serde(default)]
   pub costs: Costs,
   #[serde(default)]
   pub effort: EffortGrid,
   pub sa: SaParams,
-  // 예전 설정의 [ga](유전 알고리즘)는 더 이상 쓰지 않으며 남아 있어도 무시됨
   // 러스트 코드 코퍼스 (analyze-code): 글자 배열(code_share)과 심볼 레이어가 같이 씀. 없으면 기본값
   #[serde(default)]
   pub code: CodeConfig,
@@ -313,13 +307,8 @@ pub struct SymbolsConfig {
   pub pairs: Vec<String>,
   // 담금질 한 번의 이동 횟수 (여러 번 시작하는 규칙은 [sa]의 starts_per_batch, stale_batches, max_starts)
   pub steps: usize,
-  // 레이어와 구형 symbols 명령의 상한. BASE 탐색 횟수에는 영향을 주지 않음.
+  // 레이어 탐색 횟수 상한. BASE 탐색 횟수에는 영향을 주지 않음.
   pub layer_max_starts: usize,
-  // 예전 자리 (이제 [code]의 corpus_file, crates). 남아 있으면 옮기라고 알려 줌
-  #[serde(rename = "code_corpus_file")]
-  old_corpus_file: Option<toml::Value>,
-  #[serde(rename = "code_crates")]
-  old_crates: Option<toml::Value>,
 }
 
 impl Default for SymbolsConfig {
@@ -329,8 +318,6 @@ impl Default for SymbolsConfig {
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
       layer_max_starts: 400,
-      old_corpus_file: None,
-      old_crates: None,
     }
   }
 }
@@ -338,9 +325,6 @@ impl Default for SymbolsConfig {
 impl SymbolsConfig {
   pub fn validate(&self) -> anyhow::Result<()> {
     let sym = |c: char| c.is_ascii_punctuation();
-    if self.old_corpus_file.is_some() || self.old_crates.is_some() {
-      anyhow::bail!("[symbols] code_corpus_file and code_crates moved to [code] as corpus_file and crates");
-    }
     if self.base_slot_extra < 0.0 { anyhow::bail!("symbols.base_slot_extra must be non-negative"); }
     if self.layer_max_starts == 0 { anyhow::bail!("symbols.layer_max_starts must be > 0"); }
     if self.steps == 0 { anyhow::bail!("symbols.steps must be > 0"); }
@@ -653,21 +637,16 @@ wikipedia_download = true
   }
 
   #[test]
-  fn old_scoring_settings_are_ignored() {
-    // 예전 설정 파일의 score_normalization, [rates]가 남아 있어도 읽히고 [costs] 기본값을 씀
-    let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
-    let mut table: toml::Table = toml::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap()).unwrap();
+  fn missing_costs_use_defaults() {
+    let mut table: toml::Table = toml::from_str(include_str!("../config.toml")).unwrap();
     table.remove("costs");
-    table.extend(toml::from_str::<toml::Table>(&format!("{url}score_normalization = \"iqr\"\n[rates]\neffort = 0.2\nsfb = 0.2\nrolling = 0.3\nscissors = 0.3\n")).unwrap());
-    // 예전의 [weights] redirect 배율도 무시
-    table.get_mut("weights").unwrap().as_table_mut().unwrap().insert("redirect".into(), toml::Value::Float(-2.0));
     let c: Config = toml::Value::Table(table).try_into().unwrap();
     c.validate().unwrap();
     assert_eq!((c.costs.sfb, c.costs.full_scissors, c.costs.inroll, c.costs.effort, c.costs.redirect), (2.5, 8.0, 2.0, 1.0, 1.0));
   }
 
   #[test]
-  fn hand_limits_default_to_old_behavior() {
+  fn hand_limits_default_to_min_hand_usage() {
     let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
     let mut base: toml::Table = toml::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap()).unwrap();
     base.retain(|k, _| !k.starts_with("wikipedia_") && !k.starts_with("hand_"));
@@ -728,17 +707,11 @@ wikipedia_download = true
 
   #[test]
   fn stale_batches_default_and_validation() {
-    let mut c = config("wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n[sa]\nmax_no_improve = 1500\nstop_after_hits = 1");
+    let mut c = config("wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n[sa]\nmax_no_improve = 1500");
     assert_eq!(c.sa.stale_batches, 3);
     c.validate().unwrap();
     c.sa.stale_batches = 0;
     assert!(c.validate().is_err());
-  }
-
-  #[test]
-  fn obsolete_center_setting_is_ignored() {
-    let url = "wikipedia_dump_url = \"https://m.org/a.xml.bz2\"\n";
-    assert!(config(&format!("{url}center_rare = 3")).validate().is_ok());
   }
 
   #[test]
@@ -767,9 +740,6 @@ wikipedia_download = true
     for bad in ["crates = []", r#"crates = ["a/b"]"#, "corpus_file = \"\""] {
       assert!(config(&format!("{url}[code]\n{bad}\n")).validate().is_err(), "{bad}");
     }
-    // 예전 자리([symbols])에 남은 코드 코퍼스 설정은 옮기라고 알려 줌
-    let err = config(&format!("{url}[symbols]\ncode_crates = [\"syn\"]\n")).validate().unwrap_err().to_string();
-    assert!(err.contains("moved to [code]"), "{err}");
   }
 
   #[test]
