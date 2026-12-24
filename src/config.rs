@@ -270,11 +270,9 @@ pub struct SymbolsConfig {
   // RAISE를 우선하되 심볼별 빈도와 이동 비용에 따라 BASE에 2개 또는 3개를 배치
   pub base_slot_extra: f32,
   // 순서 있는 짝: 같은 줄에만. 한 손 안이면 떨어져 있어도 되고 첫 글자가 왼쪽, 양손에 나뉘면 좌우 대칭(같은 손가락)에
-  // 첫 글자가 왼손. 순서 있는 짝과 없는 짝은 가리지 않고 모양이 같은 짝끼리 맞춤: 한 손 가로 짝은 같은 두 열(한 칸씩 넓은
-  // 짝은 같은 줄에서 감쌀 때만), 한 손 세로 짝은 같은 두 줄, 양손 대칭 짝은 같은 열이나 같은 줄(꺾이면 바로 옆끼리만)
+  // 첫 글자가 왼손. 한 손 가로 짝은 같은 두 열(한 칸씩 넓은
+  // 짝은 같은 줄에서 감쌀 때만), 양손 대칭 짝은 같은 열이나 같은 줄(꺾이면 바로 옆끼리만)
   pub pairs: Vec<String>,
-  // 순서 없는 짝: 위 자리에 더해 한 손 같은 열(떨어져 있어도 됨)도 되고, 어느 쪽이 먼저든
-  pub loose_pairs: Vec<String>,
   // 담금질 한 번의 이동 횟수 (여러 번 시작하는 규칙은 [sa]의 starts_per_batch, stale_batches, max_starts)
   pub steps: usize,
   // 레이어와 구형 symbols 명령의 상한. BASE 탐색 횟수에는 영향을 주지 않음.
@@ -291,7 +289,6 @@ impl Default for SymbolsConfig {
     Self {
       base_slot_extra: 3.0,
       pairs: ["()", "[]", "{}", "<>"].iter().map(|s| (*s).to_string()).collect(),
-      loose_pairs: ["'\"", ":;", "/\\"].iter().map(|s| (*s).to_string()).collect(),
       steps: 3_000_000,
       layer_max_starts: 400,
       old_corpus_file: None,
@@ -310,7 +307,7 @@ impl SymbolsConfig {
     if self.layer_max_starts == 0 { anyhow::bail!("symbols.layer_max_starts must be > 0"); }
     if self.steps == 0 { anyhow::bail!("symbols.steps must be > 0"); }
     let mut seen = String::new();
-    for p in self.pairs.iter().chain(&self.loose_pairs) {
+    for p in &self.pairs {
       let cs: Vec<char> = p.chars().collect();
       if cs.len() != 2 || cs[0] == cs[1] || !cs.iter().all(|&c| sym(c)) {
         anyhow::bail!("symbols pairs must be two different ASCII symbols, found {p:?}");
@@ -687,7 +684,8 @@ wikipedia_download = true
     t.extend(toml::from_str::<toml::Table>(url).unwrap());
     let c: Config = toml::Value::Table(t).try_into().unwrap();
     c.validate().unwrap();
-    assert_eq!((c.symbols.pairs.len(), c.symbols.loose_pairs[0].as_str(), c.code.crates.len(), c.code.crates[0].as_str()), (4, "'\"", 40, "tauri"));
+    assert_eq!(c.symbols.pairs, ["()", "[]", "{}", "<>"]);
+    assert_eq!((c.code.crates.len(), c.code.crates[0].as_str()), (40, "tauri"));
     let c = config(&format!("{url}[code]\ncrates = [\"syn\"]\n[symbols]\nsteps = 5\n"));
     c.validate().unwrap();
     assert_eq!(c.symbols.layer_max_starts, 400);
@@ -696,8 +694,7 @@ wikipedia_download = true
     let file = config(url);
     assert_eq!(format!("{:?}", file.symbols), format!("{:?}", SymbolsConfig::default()));
     assert_eq!(format!("{:?}", file.code), format!("{:?}", CodeConfig::default()));
-    for bad in [r#"pairs = ["(("]"#, r#"pairs = ["()"]
-loose_pairs = ["(\""]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra = -1.0", r#"pairs = ["(1"]"#] {
+    for bad in [r#"pairs = ["(("]"#, r#"pairs = ["()", "(]"]"#, "steps = 0", "layer_max_starts = 0", "base_slot_extra = -1.0", r#"pairs = ["(1"]"#] {
       assert!(config(&format!("{url}[symbols]\n{bad}\n")).validate().is_err(), "{bad}");
     }
     for bad in ["crates = []", r#"crates = ["a/b"]"#, "corpus_file = \"\""] {
